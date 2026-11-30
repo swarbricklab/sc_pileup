@@ -190,9 +190,12 @@ ref:
 
 # -- Containers -- #
 # Focused per-tool images (public biocontainers / Docker Hub) replacing the
-# monolithic Demuxafy.sif. Versions match what Demuxafy.sif shipped so results are
-# unchanged, except samtools_depth (below), which writes the same records with a
-# newer samtools. Snakemake pulls docker:// images once into its singularity prefix.
+# monolithic Demuxafy.sif. cellsnp, popscle, samtools and bcftools carry the
+# versions Demuxafy.sif shipped. souporcell carries vartrix 1.1.22, minimap2 2.26
+# and samtools 1.9, where Demuxafy.sif carries 1.1.3, 2.7 and 1.15. samtools_depth
+# (below) is samtools 1.22 and writes the same records as souporcell's
+# samtools 1.9 + bedtools pass. Snakemake pulls docker:// images once into its
+# singularity prefix.
 containers:
   cellsnp:    docker://quay.io/biocontainers/cellsnp-lite:1.2.2--hb0d9459_3
   # built from statgen/popscle @ da70fc78 (the commit Demuxafy.sif shipped); the

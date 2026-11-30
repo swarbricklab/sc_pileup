@@ -86,9 +86,11 @@ v1 runs whole-BAM. The chrom-split lever helps only the post-remap half.
 Upstream has bumped to **souporcell3** (Bioinformatics 2024). Do **not** bundle
 that upgrade with this refactor:
 
-- the split must be **behaviour-preserving**, so it pins the same toolchain
-  snp_demux clusters with — souporcell/vartrix/minimap2 from `Demuxafy.sif`
-  (vartrix 1.1.3, minimap2 2.7), whose prep commands match `cumulusprod/souporcell:2.5`;
+- the split must be **behaviour-preserving**, so it runs souporcell 2.5's remap
+  and vartrix commands in the `cumulusprod/souporcell:2.5` image
+  (`containers.souporcell`), which carries vartrix 1.1.22, minimap2 2.26 and
+  samtools 1.9. The older all-in-one `Demuxafy.sif` carries vartrix 1.1.3,
+  minimap2 2.7 and samtools 1.15;
 - souporcell3 may change matrix/VCF formats and cluster output, which would
   ripple into snp_demux's clustering, `vireosnp` annotation, Demuxafy consensus,
   and `geno_concordance.py` — and bcarc_chromium's demux results already exist on
