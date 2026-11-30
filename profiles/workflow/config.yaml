@@ -186,3 +186,16 @@ set-resources:
     threads: 1
     mem: "4GB"  # about twice the 2.0 GB peak
     runtime: 30
+  # The pileup tables of one capture (rules/qc.smk): one read of each of its
+  # matrices, in the controller's Python. Memory follows the entry lines of
+  # the engine being read, not the panel: about 100 bytes per line, summed
+  # over that engine's matrices, so 8GB holds about 80 million lines. Above
+  # that PBS stops the job for memory, the retries ask for the same 8GB, and
+  # the rule fails with no table written. Measured with /usr/bin/time on eight
+  # captures of a 138-capture cohort: peaks of 0.1 to 2.3 GiB, each under 15 s;
+  # on its largest capture (23.1 million DP entries, 35.7 million vartrix
+  # lines), 3.3 GiB in under 30 s. Walltime that is not used is not charged.
+  collect_pileup_tables:
+    threads: 1
+    mem: "8GB"
+    runtime: 30

@@ -112,6 +112,52 @@ The souporcell engine's covered-variant scan (`souporcell_covered_variants`, `wo
 - **What the table step stops on.** It reads the allele and contig columns as text and the rest as integers, and writes through `qc_io.write_table`, so it stops where the scan does not: an allele or contig that reads as a missing value (`NA` and the other words the writer refuses), a POS written in hexadecimal (BusyBox awk in the samtools image reads `0x0c` as 12), and bytes in either VCF that are not UTF-8.
 - **Cost and switch.** It reads each capture's BAM again with one CPU, which `qc: true` alone never does, so it has its own switch, `qc_scan_depth` (default `false`). The profile entries of the two rules in `profiles/workflow/config.yaml` give the measured time and memory. The rerun guard of the unit tests digests `souporcell_scan_depth` and its script (`QC_COSTLY_RULES`), so an edit to either shows there.
 
+### The pileup tables: `matrices.pileup.tsv`
+
+Rule `collect_pileup_tables` writes these tables for every capture under `qc: true`, one job per capture. For each barcode set that ran and each engine that ran for the capture, it reads every matrix once, in chunks of entries, and never makes a dense matrix. It reads kept outputs only: the matrices, `cellSNP.base.vcf.gz`, `cellSNP.samples.tsv`, `variants.vcf`, `barcodes.tsv` and popscle's merged `pileup.{var,cel,plp}.gz`. A later table from the same pass is one more output of the rule, so on a finished tree the rule runs again once per capture, reads every matrix again and rewrites the tables it wrote before, and no pileup rule runs.
+
+**Memory.** The job's memory follows the entry lines of the engine it is reading, not the panel: about 100 bytes per line, summed over that engine's matrices (for vartrix, `ref.mtx` and `alt.mtx` together). The 8GB in `profiles/workflow/config.yaml` therefore holds about 80 million entry lines of one engine. Above that PBS stops the job for memory, the retries ask for the same 8GB, and the rule fails without writing a table. Raise the rule's `mem` in the profile for such a capture.
+
+#### `matrices.pileup.tsv`
+
+One row per engine file: cellSNP-lite's `AD`, `DP` and `OTH` matrices, vartrix's `ref` and `alt` matrices, and popscle's `pileup.plp.gz` (`plp`). The key is `capture_id`, `pileup_engine`, `matrix`. Each row says whether the file agrees with its own size line, with the engine's site and barcode files, and with its sibling files. A failed check is a count, and nothing stops the run.
+
+| Group | Columns | Compares |
+|---|---|---|
+| First lines | `banner_raw`, `n_comment_lines` | The file's first line as written, and the lines between it and the size line |
+| Size line | `n_rows_header`, `n_cols_header`, `n_entries_header`, `n_entries_lines` | The MatrixMarket size line with the entry lines read |
+| Axes | `n_rows_axis`, `n_cols_axis`, `n_cols_axis_repeated` | The records of the engine's site file and the barcodes of its barcode file |
+| popscle's numbering | `n_rows_axis_misnumbered`, `n_cols_axis_misnumbered` (`plp` row) | The ids of `pileup.var.gz` and `pileup.cel.gz` with their line positions |
+| Bad entries | `n_entries_row_out_of_range`, `n_entries_col_out_of_range`, `n_entries_repeated`, `n_entries_non_integer`, `n_entries_negative`, `n_entries_zero` | Each entry with the axes, with the earlier entries and with a count |
+| Coverage | `n_rows_with_entry`, `n_rows_with_positive`, `n_cols_with_entry`, `n_cols_with_positive` | Records and barcodes with an entry, and with one above 0 |
+| cellSNP-lite | `n_entries_without_dp_entry`, `n_entries_above_dp` (AD row), `n_rows_sum_differs_from_base_info` | AD within DP, and each record's sums with INFO `AD`, `DP` and `OTH` of the base VCF |
+| vartrix | `n_lines_unpaired`, `n_zero_lines` (ref and alt rows) | The two files' line lists, and the positions with REF 0 and ALT 0 |
+
+What the engines write, which the checks hold them to:
+
+- cellSNP-lite writes an entry only for a count above 0. DP is REF plus ALT and AD is ALT, so every AD entry has a DP entry at least as large, and OTH holds the other bases. `cellSNP.base.vcf.gz` carries each record's sums over the barcodes as INFO `AD`, `DP` and `OTH`.
+- vartrix writes one line list for `ref.mtx` and `alt.mtx`. A barcode with reads scored at a record gets a line in both. The line holds REF 0 and ALT 0, a zero line, when none of those reads gave an allele, or under `--umi`, which the module passes, none of the barcode's UMIs did. A read gives neither allele when it aligns to both with a score below 25, or equally well to both. A UMI gives neither when under 75 per cent of its scored reads agree on one allele.
+- souporcell and troublet read `ref.mtx` and `alt.mtx` line by line together. souporcell 2.5 takes the third line of `alt.mtx` as the size line and every later pair of lines as an entry, and troublet stops when the two lines name different positions. troublet counts every line of a record, zero lines included, toward the 20 cells a record needs.
+- popscle writes no matrix. The module keeps the merge of its per-chromosome runs. `pileup.plp.gz` holds one line per droplet and SNP with one allele code per UMI, the base of the UMI's first read. Its first two columns number the droplet and the SNP from 0, as positions in `pileup.cel.gz` and `pileup.var.gz`.
+
+How the first lines are read:
+
+- cellSNP-lite writes the banner `%%MatrixMarket matrix coordinate integer general` and vartrix `%%MatrixMarket matrix coordinate real general`, each followed by one comment line. souporcell 2.5 and troublet assume that one line. With another number they stop, or, when only `ref.mtx` differs, souporcell reads each REF count from the wrong line without an error. This table reads the file either way, and `n_comment_lines` shows the number.
+- A `symmetric` banner reads as `general`: the entries are taken as written. A `pattern` matrix has no values, so every entry counts in `n_entries_non_integer`.
+- The first line of each popscle file is its header, and the line counts start after it, as popscle's reader (demuxlet, freemuxlet) takes them. That reader stops unless the first line is the header `dsc-pileup` writes, `#DROPLET_ID SNP_ID ALLELES BASEQS` for `plp`, which `banner_raw` records. It also stops at a `DROPLET_ID` of `pileup.cel.gz` that differs from its line's position. It numbers SNPs by their line in `pileup.var.gz` and does not read `SNP_ID`. The two `_misnumbered` columns count both kinds of id.
+- On the `plp` row the droplet and SNP numbers are checked as 0-based positions against the line counts of `pileup.cel.gz` and `pileup.var.gz`. The size-line, value and comment-line columns are empty there, and the allele codes are not read.
+
+Four kinds of nothing stay apart:
+
+- An engine that did not run for the capture and barcode set has no row. An engine that ran and whose files could not be opened or parsed has rows with `matrix_status` `unreadable` and empty checks, and the rule's log names the fault. A file read beside a sibling that could not be (AD without DP, or one of `ref.mtx` and `alt.mtx` without the other) has `matrix_status` `read_sibling_unreadable`, and its checks against that sibling are empty. Running out of memory is not recorded: it stops the job.
+- A record of the site file with no entry in a matrix (`n_rows_axis` minus `n_rows_with_entry`) is a record the engine stored with no count there: in DP, a record whose molecules all carry another base.
+- A record the engine did not store is not in its site file and is not counted here. The panel holds every record.
+- A vartrix zero line is a stored entry with no allele. `n_zero_lines` counts it apart from a 0 on one allele's line, which `n_entries_zero` counts, and from an absent entry. Where the two files are out of step, or a value is bad, `n_zero_lines` also counts a position with a line in one file only, or whose value was set to 0.
+
+A record that an engine's site file holds twice is two rows of its matrices, and each copy counts in `n_rows_axis` and `n_rows_with_entry`. The panel can write a record twice, and the covered-variant scan writes a record of several bases once for each covered stretch it overlaps. A map from each engine row to its panel record (the row map) tells the copies apart, and this table does not hold one.
+
+What it cannot see: a count that is wrong but agrees with the file's size line, its axes, its sibling files and the base VCF. The checks show that the files are consistent, not that the counts are right. A record or barcode that the engine dropped before writing its files leaves no trace here.
+
 ## Writing and reading from a script
 
 QC rules run `script:` files in the controller's environment (standard library, pandas and numpy). Snakemake 7.32 adds the folder of a local script to `sys.path`, so a script in `workflow/scripts/` imports the shared module by name:
@@ -126,6 +172,8 @@ cells = qc_io.read_table(path)                  # ids stay text, ints become Int
 Snakemake runs a copy of the script from `.snakemake/scripts/`, so a script finds repository files through `qc_io` (`qc_io.DICTIONARY`), not through its own `__file__`.
 
 `qc_io.write_json(path, record)` writes a JSON record whose bytes depend on its content only: keys sorted at every level, two spaces of indent, `\n` line ends and no time stamp. `qc_io.atomic_write_bytes(path, data)` writes any other file through a temporary file and a rename, as `write_table` and `write_json` do.
+
+`qc_io.iter_mtx(path)` streams a MatrixMarket file in chunks of integer triplets, and `qc_io.read_mtx_header(path)` reads its size line. Neither checks the entries against the size line or the matrix's axes; the script that reads a matrix does.
 
 `write_table` sorts and formats the frame by the dictionary and refuses, naming the column and the first bad value, every table the check below would fail. A table is named by its file, as the check names it. The writer also refuses a float of 2^53 or more in an `int` column, since such a float may not be the integer it stood for. It judges a share by the value it will write: a share outside 0 to 1 by a rounding residue (up to 1e-12) is written as 0 or 1, so the residue does not stop a rule. It converts each column once and lets pandas write the sorted rows in chunks, so its memory stays near that of the frame. `read_table` casts each column from the dictionary and checks nothing else.
 

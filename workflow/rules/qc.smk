@@ -173,3 +173,68 @@ rule souporcell_scan_depth_table:
         logs / "qc/{platform}/{capture_id}/scan_depth_table.log",
     script:
         "../scripts/scan_depth_table.py"
+
+
+# --- The pileup tables: what each engine stored, read from its kept files ------
+# One job per capture reads each matrix of each engine that ran, for each barcode
+# set, once, and writes the tables of pileup_table_outputs() (rules/common.smk;
+# columns in workflow/schemas/qc_columns.tsv, layout in docs/qc_tables.md). It
+# reads kept outputs only: the matrices, cellSNP.base.vcf.gz, cellSNP.samples.tsv,
+# variants.vcf, barcodes.tsv and popscle's merged pileup.{var,cel,plp}.gz, never a
+# temporary file. A table added to QC_PILEUP_TABLES is one more output of the same
+# pass, so on a finished tree this rule runs again once per capture (it reads every
+# matrix again and rewrites the tables it wrote before) and no pileup rule does.
+
+
+# The kept files the rule reads, by engine: {input name after the engine: file}.
+PILEUP_TABLE_FILES = {
+    "cellsnp": {
+        "base": "cellSNP.base.vcf.gz",
+        "samples": "cellSNP.samples.tsv",
+        "dp": "cellSNP.tag.DP.mtx",
+        "ad": "cellSNP.tag.AD.mtx",
+        "oth": "cellSNP.tag.OTH.mtx",
+    },
+    "popscle": {"var": "pileup.var.gz", "cel": "pileup.cel.gz", "plp": "pileup.plp.gz"},
+    "souporcell": {
+        "variants": "variants.vcf",
+        "barcodes": "barcodes.tsv",
+        "ref": "ref.mtx",
+        "alt": "alt.mtx",
+    },
+}
+
+
+def _pileup_table_inputs(wildcards):
+    """The engine outputs of this capture, named <set prefix><engine>_<file>
+    (the empties set's prefix is empties_)."""
+    cid = wildcards.capture_id
+    plat = captures.loc[cid, "platform"]
+    ran = []  # (name prefix, results root, engine)
+    if "empties" in barcode_sets:
+        ran.append(("empties_", out_dir / "empties", "cellsnp"))
+    if "cells" in barcode_sets:
+        if "cellsnp" in engines:
+            ran.append(("", out_dir, "cellsnp"))
+        if "popscle" in engines and plat in _popscle_platforms:
+            ran.append(("", out_dir, "popscle"))
+        if "souporcell" in engines and plat in _souporcell_platforms:
+            ran.append(("", out_dir, "souporcell"))
+    files = {}
+    for prefix, root, engine in ran:
+        for name, f in PILEUP_TABLE_FILES[engine].items():
+            files["{}{}_{}".format(prefix, engine, name)] = str(
+                root / engine / plat / cid / f
+            )
+    return files
+
+
+rule collect_pileup_tables:
+    input:
+        unpack(_pileup_table_inputs),
+    output:
+        **pileup_table_outputs("{platform}", "{capture_id}"),
+    log:
+        logs / "qc/{platform}/{capture_id}/pileup_tables.log",
+    script:
+        "../scripts/collect_pileup_tables.py"
