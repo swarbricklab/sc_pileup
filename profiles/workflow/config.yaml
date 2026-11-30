@@ -222,3 +222,12 @@ set-resources:
     threads: 1
     mem: "4GB"
     runtime: 30
+  # qc_empties_selection reads the capture's raw matrix once, as
+  # select_empty_barcodes does (rules/qc.smk). Measured with /usr/bin/time on raw
+  # matrices of 110,487 to 3,140,851 barcodes (2.8 to 129 million entries): 1 to
+  # 28 s of CPU and a peak of 0.22 to 1.19 GB. The runtime leaves room for a
+  # slower node and a larger matrix.
+  qc_empties_selection:
+    threads: 1
+    mem: "4GB"  # about three times the 1.19 GB peak
+    runtime: 30

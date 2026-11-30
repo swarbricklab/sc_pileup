@@ -65,7 +65,8 @@ barcode_sets: [cells]
 # -- QC summary metrics -- #
 # Additive, downstream-neutral: writes per-capture + cohort coverage metrics
 # (CSV) under <outs.root>/qc/, and per-capture QC tables under outs.qc, among
-# them the panel's records and samples read from the capture's site VCF
+# them the panel's records and samples read from the capture's site VCF and,
+# when barcode_sets holds empties, how the capture's empty droplets were chosen
 # (docs/qc_tables.md). The panel tables class each record by its samples'
 # genotypes, so they need the same access as the panel VCF. Each capture also
 # gets a run record, run.json: what the QC run is, and the digests of what it
