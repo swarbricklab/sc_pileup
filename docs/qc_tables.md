@@ -21,7 +21,7 @@ The QC tables describe what each engine read and stored, one table per unit (a p
 - Booleans are `true` and `false`. Counts start with `n_` and are integers within int64. Proportions start with `share_` and lie from 0 to 1. Floats have six significant figures, and -0.0 is written `0`.
 - A column that names a tool says which kind: `pileup_engine` (`cellsnp`, `popscle`, `souporcell`), never a bare `engine`.
 - A symmetric pair takes two key columns `<name>_1` and `<name>_2`, sorted so that `<name>_1` comes first.
-- The digest of a `.tsv.gz` table is the sha256 of its decompressed content, since gzip's bytes differ between zlib builds.
+- The digest of a `.tsv.gz` table is the sha256 of its decompressed content, since gzip's bytes differ between zlib builds. `qc_io.sha256_file` computes it.
 
 ## The column dictionary
 
@@ -186,6 +186,86 @@ Four kinds of nothing stay apart:
 
 What it cannot see: whether the sites tell the pool's donors apart, which needs the panel's genotypes and the demux calls, and which donor or the soup a molecule came from.
 
+### Adding a table
+
+Each per-capture table is declared once, beside the rule that writes it in `workflow/rules/qc.smk`:
+
+```python
+qc_table("panel_records.pileup.tsv.gz", "panel_records")
+```
+
+`qc_table(name, domain, barcode_sets=None, when=None)` takes the file name, the table's domain, the barcode sets it is written for (`None`: one table per capture; `("cells", "empties")`: one per set, the empties one in `empties/`) and `when`, a function of `(capture_id, platform)` that is true for the captures that get the table (`None`: every capture). `pileup_targets()` then requests the table for those captures under `qc: true`, and `qc_run_record` lists it in `run.json`. A QC file that is not a table, such as a JSON record, is declared with `qc_file(name, barcode_sets=None, when=None)` and listed with its digest. The scan-depth files, for example, exist only where `qc_scan_depth` is on and the souporcell engine runs:
+
+```python
+qc_table("panel_records.pileup.scan.tsv.gz", "panel_records_with_depth", when=_scan_depth_here)
+qc_file("panel_records.pileup.scan.json", when=_scan_depth_here)
+```
+
+The domain is the set of rows a table covers. A table of each set's barcodes gives one word per set, `{"cells": "predemux_cells", "empties": "empties"}`:
+
+| Domain | Rows |
+|---|---|
+| `panel_records` | every record of the VCF the capture piles at |
+| `panel_records_with_depth` | the panel records with a depth position samtools reported, a subset of `panel_records` |
+| `panel_samples` | every sample column of that VCF |
+| `engine_matrices` | every matrix of each engine that ran in the barcode set, popscle's `pileup.plp.gz` included |
+| `predemux_cells` | the barcodes of the capture's list (captures.csv `barcodes`), the `cells` set, as each engine's barcode file holds them |
+| `empties` | the barcodes of the empty-droplet selection, the `empties` set, as cellsnp-lite's barcode file holds them |
+
+## The run record: `run.json`
+
+Each capture gets `<outs.qc>/<platform>/<capture_id>/run.json`, written by rule `qc_run_record` with `qc_io.write_json`. It says what this QC run is and what it read. Its two parts are kept apart:
+
+- **The collector** is this QC run: the module's commit, the consumer's commit and the config as resolved now. It says nothing about the run that made the engine outputs.
+- **The products** are what is on disk, read now: the site VCF's digests, the contig order of its header and of its records, the BAM's header, and each barcode set's list and engine outputs, with the producer's facts where a kept file gives them.
+
+A collector is not the producer. It can digest what is on disk, but it can state an engine's version, its options and the BAM it read only where a kept file of the run that made the outputs gives them, and writes `unavailable_in_source_run` otherwise. The collector's config can differ from the producer's: a config change that plans no engine job, or a run under `--rerun-triggers mtime`, leaves outputs made under other settings.
+
+The record holds no time stamp and no path that the config does not give as written, so two runs over the same files write the same bytes. Rule `qc_bam_header` writes the BAM's header to a temporary file beside it, which only the run record reads.
+
+| Key | Holds |
+|---|---|
+| `module`, `units_version`, `capture_id`, `platform` | `sc_pileup`, `1`, the capture |
+| `run_id` | 16 hex characters, below |
+| `collector.git_commit` | The module's commit at HEAD, read at run time from its own checkout; `unavailable` when the module is not the top of a git checkout or git cannot read it (a checkout another user owns, for one) |
+| `collector.git_dirty` | `true` when a tracked file differs from that commit (untracked files do not count); `unavailable: ` and the reason as above |
+| `collector.consumer_commit` | Config `consumer_commit` as given, else `not_supplied`. Read at run time, so a new value plans no job |
+| `collector.config` | The config resolved for the capture: `engines`, `barcode_sets`, `panel_kind`, `somatic_non_snv`, `panel`, `inputs` (`bam`, `barcodes`, `sites_vcf` and `sites_vcf_piled`, as configured), `parameters` per engine (with the BAM the config routes each engine to) and `containers`, the images as configured |
+| `products.panel` | `panel_records_source` (`rebuilt`: the record list was made here from the VCF), `n_records`, `n_samples`, the three digests and `bcftools_version` copied from `panel.pileup.json`, `n_records_cellsnp_loadable`, `n_vcf_header_contigs` and `vcf_header_contig_list_sha256` (the IDs of the header's `##contig` lines in order), `record_contig_order` (contigs in the order the records first name them) and `contigs_in_one_block_each` |
+| `products.bam` | `header_sha256`, `n_header_lines`, `n_contigs`, `contig_list_sha256` (the `@SQ` names in order), `n_vcf_header_contigs_in_bam`, `vcf_header_contig_order_matches_bam`, `record_contigs_not_in_bam`, `record_contig_order_matches_bam`, `object_id` |
+| `products.barcode_sets.<set>.barcode_list` | `source` (`captures_csv` or `select_empty_barcodes`), `n_barcodes`, `barcode_axis_sha256`, `barcode_members_sha256`, `n_repeated` |
+| `products.barcode_sets.<set>.engines.<engine>.files.<file>` | `sha256` and `n_lines` of each kept file the engine wrote |
+| `...engines.<engine>.row_axis` | `file`, `n_rows`, `n_header_lines` of the engine's site file |
+| `...engines.<engine>.barcode_axis` | `file`, `n_barcodes`, the two barcode digests, `order_against_list` (`same`, `sorted` or `other`), `members_equal_list`, `n_not_in_list`, `n_list_not_in_axis`, `n_repeated` |
+| `...engines.<engine>.matrices.<file>` | `n_rows`, `n_cols` and `n_entries` from the size line, and whether they equal the row axis, the barcode axis and the file's entry lines |
+| `...engines.<engine>.producer` | `n_logs_expected`, `n_logs_read`, `log_sha256` (by the log's file name), `version`, `options`, `bam` and `from_logs`: each a value from a kept log or `unavailable_in_source_run` |
+| `tables.<path>` | Each declared table: `n_rows`, `sha256`, `domain` |
+| `qc_files.<path>` | Each declared QC file that is not a table: `sha256` |
+
+**The barcode axes.** `barcode_axis_sha256` is the sha256 of the list in its order, one barcode a line, as `zcat barcodes.tsv.gz | sha256sum` gives it; for popscle it is the `BARCODE` column of `pileup.cel.gz` written that way. `barcode_members_sha256` is the same over the sorted distinct barcodes, so a list reordered with the same members changes the first digest and not the second. `order_against_list` is `same` when the axis holds its barcodes in the list's order (as a subsequence when the members differ), else `sorted` when it is in byte order, else `other`.
+
+**What the kept logs give.** The engines' rules write their logs under `outs.logs`. The run record reads a log by its path when it exists; logs are not inputs, so a tree without them, such as a copy a consumer tracks with DVC, plans nothing for them. Every log read is counted and digested, and a fact comes only from a log in the tool's own form: a cellsnp-lite log that does not open with its start line gives none.
+
+| Engine | Log | Gives | Does not give |
+|---|---|---|---|
+| cellsnp | `cellsnp/<platform>/<capture_id>.log` | `n_candidate_variants` (records loaded from the site VCF), `n_barcodes`, `max_depth_unlimited`, `finished` | version, options, BAM: cellsnp-lite 1.2.2 logs none |
+| souporcell | `souporcell/<platform>/<capture_id>/covered_variants.log` | `scan_samtools_version`, from the first line of `samtools --version` the scan writes | the BAM |
+| souporcell | `souporcell/<platform>/<capture_id>/vartrix.log` | nothing: at its default `--log-level error` vartrix logs no version and no option | version, options, BAM |
+| popscle | `popscle/<platform>/<capture_id>/dsc_pileup_<chrom>.log`, one per chromosome | `options` in effect (without the three that name a per-chromosome temporary file), `options_agree_across_logs`, `n_markers_read` (summed) | version; the BAM, since dsc-pileup reads a temporary per-chromosome cut of it |
+
+The empties set has its own cellsnp log, `empties/cellsnp/<platform>/<capture_id>.log`.
+
+**What a digest covers.**
+
+- A file's `sha256` is of its content, decompressed for `.gz`. Equal digests mean equal content; they say nothing about how the file was made.
+- The three panel digests are copied from `panel.pileup.json` (bcftools' own text, under the bcftools version it records), never computed again with another serialization.
+- `header_sha256` is of `samtools view -H --no-PG`. It names a header and not the reads: two BAMs with one header and different reads share it. `object_id` holds captures.csv's optional `bam_object_id` as given, an id of the BAM's content that the consumer trusts (such as its DVC md5), and `not_supplied` without one.
+- `log_sha256` is of each log's text, keyed by the log's file name. A log holds the times of its run, so its digest changes with every run, even over identical outputs.
+- Two contig orders are checked against the BAM's `@SQ` lines. `vcf_header_contig_order_matches_bam` is popscle's own check (dsc-pileup stops before it reads a record when it fails): walking the `@SQ` lines in order, the header's position of each contig its `##contig` lines list rises, and at least one is listed. `record_contig_order_matches_bam` is about the records: every contig the records name is in the BAM's header, the records of each contig form one block, and the blocks come in the `@SQ` order. A VCF can pass one and fail the other.
+- `run_id` is the first 16 hex characters of a sha256 over what is known before any output is written: the module, the units version, the capture, the collector's config, the panel's digests, bcftools version and header contig list, each barcode list's ordered digest and the BAM's header digest and object id. It leaves out the commit keys, the configured paths (`inputs` and `panel.common_sites`, which stay in the record: each file they name is named by its digest, and a path differs between clones), the engine outputs and the QC files, so equal `run_id` values do not prove equal products: compare `git_commit` and the digests under `products`, `tables` and `qc_files` too.
+
+**In comparisons.** `.tests/integration/compare_golden.py` reads a `.json` file as JSON and leaves out `git_commit`, `git_dirty`, `consumer_commit` and `log_sha256` at every level. Every other value is compared.
+
 ## Writing and reading from a script
 
 QC rules run `script:` files in the controller's environment (standard library, pandas and numpy). Snakemake 7.32 adds the folder of a local script to `sys.path`, so a script in `workflow/scripts/` imports the shared module by name:
@@ -202,6 +282,8 @@ Snakemake runs a copy of the script from `.snakemake/scripts/`, so a script find
 `qc_io.write_json(path, record)` writes a JSON record whose bytes depend on its content only: keys sorted at every level, two spaces of indent, `\n` line ends and no time stamp. `qc_io.atomic_write_bytes(path, data)` writes any other file through a temporary file and a rename, as `write_table` and `write_json` do.
 
 `qc_io.iter_mtx(path)` streams a MatrixMarket file in chunks of integer triplets, and `qc_io.read_mtx_header(path)` reads its size line. Neither checks the entries against the size line or the matrix's axes; the script that reads a matrix does.
+
+`qc_io.sha256_and_lines(path)` gives a file's digest and its line count from one read. `qc_io.read_barcode_list(path)` reads a one-barcode-per-line file (the capture's list, cellsnp-lite's `cellSNP.samples.tsv`, the souporcell engine's `barcodes.tsv`) and `qc_io.read_popscle_barcodes(path)` the `BARCODE` column of popscle's `pileup.cel.gz`, each in file order.
 
 `write_table` sorts and formats the frame by the dictionary and refuses, naming the column and the first bad value, every table the check below would fail. A table is named by its file, as the check names it. The writer also refuses a float of 2^53 or more in an `int` column, since such a float may not be the integer it stood for. It judges a share by the value it will write: a share outside 0 to 1 by a rounding residue (up to 1e-12) is written as 0 or 1, so the residue does not stop a rule. It converts each column once and lets pandas write the sorted rows in chunks, so its memory stays near that of the frame. `read_table` casts each column from the dictionary and checks nothing else.
 

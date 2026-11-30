@@ -88,12 +88,63 @@ def qc_path(platform, capture_id, name, barcode_set="cells"):
     return str(folder / name)
 
 
-# The panel files each capture gets under qc: true (rules/qc.smk, qc_panel_records).
-QC_PANEL_OUTPUTS = [
-    "panel_records.pileup.tsv.gz",
-    "panel_samples.pileup.tsv",
-    "panel.pileup.json",
-]
+# --- The QC files of a capture, each declared once ---------------------------
+# A rule that writes a per-capture QC table declares it with qc_table(), beside
+# the rule in rules/qc.smk, and a per-capture QC file that is not a table (a
+# JSON record) with qc_file(). pileup_targets() then requests each for the
+# captures it applies to under qc: true, and qc_run_record lists it in run.json:
+# a table under `tables` with its rows, digest and domain, another file under
+# `qc_files` with its digest. Nothing else names them.
+QC_TABLES = []
+QC_FILES = []
+
+
+def qc_table(name, domain, barcode_sets=None, when=None):
+    """Declare a per-capture QC table: its file name; its domain, the set of
+    rows it covers (a word docs/qc_tables.md defines), or {barcode set: word}
+    for a table of each set's barcodes; the barcode sets it is written for
+    (None: one table per capture, whatever the sets; a table of the empties set
+    goes in the empties/ subfolder); and `when`, a function of (capture_id,
+    platform) that is true for the captures that get it (None: every capture)."""
+    QC_TABLES.append((name, domain, barcode_sets, when))
+
+
+def qc_file(name, barcode_sets=None, when=None):
+    """Declare a per-capture QC file that is not a table, as qc_table() does."""
+    QC_FILES.append((name, None, barcode_sets, when))
+
+
+def _qc_declared(entries, capture_id, platform):
+    out = []
+    for name, domain, sets, when in entries:
+        if when is not None and not when(capture_id, platform):
+            continue
+        for s in [None] if sets is None else [s for s in sets if s in barcode_sets]:
+            rel = name if s in (None, "cells") else str(Path(s) / name)
+            word = domain.get(s) if isinstance(domain, dict) else domain
+            out.append((rel, word, qc_path(platform, capture_id, name, s or "cells")))
+    return out
+
+
+def qc_tables(capture_id, platform):
+    """[(path relative to the capture's QC folder, domain, path)] of the
+    declared tables this config writes for the capture, in declaration order."""
+    return _qc_declared(QC_TABLES, capture_id, platform)
+
+
+def qc_files(capture_id, platform):
+    """[(path relative to the capture's QC folder, path)] of the declared QC
+    files that are not tables, as qc_tables() gives the tables."""
+    return [
+        (rel, path) for rel, _, path in _qc_declared(QC_FILES, capture_id, platform)
+    ]
+
+
+# consumer_commit (optional): the commit of the repository that runs this
+# module, written as given into each capture's run.json. The run record reads
+# it from the config at run time, not as a param, so a new value plans no job.
+# Unset, the record says not_supplied.
+config.setdefault("consumer_commit", "")
 
 # The scan-depth files each capture the souporcell engine runs on gets under
 # qc_scan_depth: true (rules/qc.smk, souporcell_scan_depth_table). Off unless set,
@@ -137,8 +188,9 @@ QC_PILEUP_TABLES = ["matrices.pileup.tsv", "cells.pileup.tsv.gz"]
 def pileup_table_outputs(platform, capture_id):
     """{output name: path} of collect_pileup_tables for one capture: the unit of
     each table (`matrices`, `cells`), with `empties_` in front for the empties
-    set. Rules pass the wildcards ("{platform}", "{capture_id}") and
-    pileup_targets() the values, so both build the paths one way."""
+    set. The rule passes the wildcards ("{platform}", "{capture_id}"). Each
+    table is also declared with qc_table() beside the rule, which gives
+    pileup_targets() and the run record the same paths through qc_path()."""
     out = {}
     for name in QC_PILEUP_TABLES:
         unit = name.split(".")[0]
@@ -261,12 +313,12 @@ def pileup_targets():
     # Additive QC summary (goal-1: reads the outputs above, changes nothing).
     if config.get("qc", True):
         targets.append(str(out_dir / "qc/cohort_metrics.csv"))
-        # The panel files and the pileup tables of each capture (rules/qc.smk).
+        # Each capture's declared QC files (qc_table, qc_file) and its run record.
         for capture_id, row in captures.iterrows():
-            targets += [
-                qc_path(row["platform"], capture_id, name) for name in QC_PANEL_OUTPUTS
-            ]
-            targets += pileup_table_outputs(row["platform"], capture_id).values()
+            plat = row["platform"]
+            targets += [path for _, _, path in qc_tables(capture_id, plat)]
+            targets += [path for _, path in qc_files(capture_id, plat)]
+            targets.append(qc_path(plat, capture_id, "run.json"))
     return targets
 
 

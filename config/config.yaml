@@ -8,6 +8,9 @@
 # -- Inputs -- #
 deps:
   # One row per capture: capture_id, platform, bam, barcodes  (see config/captures.csv)
+  # Optional column bam_object_id: an id of the BAM's content that the consumer
+  # trusts, such as its DVC md5, written as given into the capture's run.json
+  # (a digest of the BAM's header names the header, not the reads).
   captures: config/captures.csv
   # The sites to pile up. Swap this per purpose:
   #   * germline common-SNP panel  -> feeds vireo/demuxlet/freemuxlet (demux)
@@ -64,8 +67,9 @@ barcode_sets: [cells]
 # (CSV) under <outs.root>/qc/, and per-capture QC tables under outs.qc, among
 # them the panel's records and samples read from the capture's site VCF
 # (docs/qc_tables.md). The panel tables class each record by its samples'
-# genotypes, so they need the same access as the panel VCF. Set false to skip.
-# See workflow/rules/qc.smk.
+# genotypes, so they need the same access as the panel VCF. Each capture also
+# gets a run record, run.json: what the QC run is, and the digests of what it
+# read. Set false to skip. See workflow/rules/qc.smk.
 qc: true
 # The read depth the souporcell engine's covered-variant scan tests for each
 # panel record, which the scan deletes, and the depth at the record's own bases:
@@ -75,6 +79,10 @@ qc: true
 # scan itself on a 200,000-record panel and longer on a 6-million-record one,
 # so it has its own switch. Off unless set; it does not depend on `qc`.
 qc_scan_depth: false
+# The commit of the repository that runs this module, written as given into
+# each run.json; unset, the record says not_supplied. Give it as a string
+# (quoted), since a commit of digits alone would be read as a number.
+# consumer_commit: "<commit>"
 
 # -- What kind of site VCF this is -- #
 # germline : a common-SNP / per-pool demux panel (default).
