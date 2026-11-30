@@ -6,6 +6,11 @@ headers carry volatile `##` lines, so we compare *content*, not raw bytes:
 
   * .vcf / .vcf.gz : compare the data records only (lines not starting with '#')
   * other .gz      : compare the DECOMPRESSED bytes (ignores the gzip mtime)
+  * .json          : compare the parsed content with the keys in SKIP_JSON_KEYS
+                     left out at every level (a run record's commit fields
+                     differ between clones and commits, and its log digests
+                     between runs, since a log holds its run's times); key
+                     order and whitespace are ignored
   * everything else: compare raw bytes
 
 Exits non-zero (and lists them) if any golden file is missing from the fresh
@@ -15,19 +20,36 @@ Usage:  compare_golden.py GOLDEN_DIR FRESH_DIR
 """
 import gzip
 import hashlib
+import json
 import sys
 from pathlib import Path
 
 IGNORE_SUFFIXES = (".bai", ".csi", ".tbi", ".fai")
+SKIP_JSON_KEYS = ("git_commit", "git_dirty", "consumer_commit", "log_sha256")
 
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _without_skipped_keys(obj):
+    if isinstance(obj, dict):
+        return {k: _without_skipped_keys(v) for k, v in obj.items()
+                if k not in SKIP_JSON_KEYS}
+    if isinstance(obj, list):
+        return [_without_skipped_keys(v) for v in obj]
+    return obj
+
+
 def content_key(path: Path) -> str:
     """A content fingerprint that ignores gzip mtime and VCF header volatility."""
     name = path.name
+    if name.endswith(".json"):
+        try:
+            obj = json.loads(path.read_text())
+        except ValueError:  # not JSON: compare the bytes
+            return _digest(path.read_bytes())
+        return _digest(json.dumps(_without_skipped_keys(obj), sort_keys=True).encode())
     if name.endswith(".vcf") or name.endswith(".vcf.gz"):
         opener = gzip.open if name.endswith(".gz") else open
         with opener(path, "rt") as fh:

@@ -200,3 +200,16 @@ set-resources:
     threads: 1
     mem: "8GB"
     runtime: 30
+  # The run record (rules/qc.smk): qc_bam_header reads the BAM's header only;
+  # qc_run_record digests every kept engine file of the capture once. Measured
+  # on ten real captures (1.5 to 80 GB BAMs, panels of 202,699 to 6,015,810
+  # records): 0.7 to 29 s of CPU, the most with popscle's files, and a peak of
+  # 0.25 GB.
+  qc_bam_header:
+    threads: 1
+    mem: "1GB"
+    runtime: 10
+  qc_run_record:
+    threads: 1
+    mem: "2GB"
+    runtime: 30

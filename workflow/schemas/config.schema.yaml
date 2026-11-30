@@ -9,7 +9,7 @@ properties:
     properties:
       captures:
         type: string
-        description: Path to captures.csv (capture_id, platform, bam, barcodes; optional donors, sites_vcf, panel_kind, raw_matrix).
+        description: Path to captures.csv (capture_id, platform, bam, barcodes; optional donors, sites_vcf, panel_kind, raw_matrix, bam_object_id).
       sites_vcf:
         type: string
         description: Path to the sites VCF the pileups are counted at (unless built in-workflow).
@@ -59,6 +59,13 @@ properties:
       runs on: the read depth the covered-variant scan tests for each panel
       record and at the record's own bases. It reads the BAM again (one
       samtools depth pass), so it is off by default and separate from qc.
+  consumer_commit:
+    type: string
+    description: >-
+      Optional. The commit of the repository that runs this module, written as
+      given into each capture's run.json (collector.consumer_commit). Read at
+      run time, so a new value plans no job. Unset or empty, the record says
+      not_supplied.
   panel_kind:
     type: string
     enum: [germline, somatic]

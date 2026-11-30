@@ -23,6 +23,7 @@ repository files through this module (`qc_io.DICTIONARY`), not its own
 import contextlib
 import csv
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -394,6 +395,70 @@ def write_json(path, record):
     which JSON cannot hold. Written with atomic_write_bytes."""
     text = json.dumps(record, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False)
     atomic_write_bytes(path, (text + "\n").encode("ascii"))
+
+
+# --------------------------------------------------------------------------- #
+# Digests
+# --------------------------------------------------------------------------- #
+def sha256_bytes(data):
+    """sha256 of `data`, as hex."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _content_blocks(path):
+    """The content of a file in blocks of 1 MiB, decompressed for a `.gz` file."""
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        yield from iter(lambda: fh.read(1 << 20), b"")
+
+
+def sha256_file(path):
+    """sha256 of a file's content, decompressed for a `.gz` file: the digest of
+    record for a compressed table, since gzip's bytes differ between zlib
+    builds. Equals `zcat FILE | sha256sum` (or `sha256sum FILE`); a file of
+    several gzip members digests as their content joined. It reads the file in
+    blocks and does not check what the content is."""
+    h = hashlib.sha256()
+    for block in _content_blocks(path):
+        h.update(block)
+    return h.hexdigest()
+
+
+def sha256_and_lines(path):
+    """(sha256_file(path), the number of `\\n` in the same content), from one
+    read of the file. A last line without `\\n` is not counted."""
+    h, n = hashlib.sha256(), 0
+    for block in _content_blocks(path):
+        h.update(block)
+        n += block.count(b"\n")
+    return h.hexdigest(), n
+
+
+# --------------------------------------------------------------------------- #
+# The engines' barcode axes
+# --------------------------------------------------------------------------- #
+def read_lines(path):
+    """The lines of a text file (`.gz` aware), in file order, without their
+    line ends. A last line without `\\n` is kept; a blank line is kept as ""."""
+    with _open_text(path) as fh:
+        return fh.read().splitlines()
+
+
+def read_barcode_list(path):
+    """The barcodes of a one-barcode-per-line file, in file order: the
+    capture's list (captures.csv `barcodes`), the empty-droplet selection, and
+    the barcode axis of cellsnp-lite (cellSNP.samples.tsv) and of the
+    souporcell engine (barcodes.tsv). Nothing is sorted, removed or checked."""
+    return read_lines(path)
+
+
+def read_popscle_barcodes(path):
+    """The barcode axis of popscle's merged pileup.cel.gz: its BARCODE column
+    in file order, which is the order of its #DROPLET_ID numbers. popscle lists
+    a barcode only when one of its reads passed the pileup's read filters."""
+    cel = pd.read_csv(path, sep="\t", dtype=str, usecols=["BARCODE"],
+                      keep_default_na=False, na_filter=False, quoting=csv.QUOTE_NONE)
+    return cel["BARCODE"].tolist()
 
 
 # --------------------------------------------------------------------------- #

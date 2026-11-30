@@ -85,6 +85,15 @@ covered-variant scan tests for each panel record, which the scan deletes, the
 depth at the record's own bases, and a check that the table rebuilds
 `variants.vcf`. It reads the BAM again, so it is not part of `qc: true`.
 
+Each capture's run record, `run.json` in the same folder, says what the QC run
+is (the module's commit, an optional `consumer_commit` and the config as
+resolved) and what it read: the site VCF's digests, the BAM's header, and the
+digest and line count of every kept engine file with its row and barcode axes.
+It states an engine's version, options or BAM only where a kept log gives them,
+and `unavailable_in_source_run` otherwise. An optional `bam_object_id` column
+of `captures.csv` (an id of the BAM's content, such as its DVC md5) is written
+as given. See [`docs/qc_tables.md`](docs/qc_tables.md), "The run record".
+
 ### Somatic site panels (`panel_kind: somatic`)
 
 Pointing the engines at a somatic (Track A) site VCF instead of a germline demux
@@ -280,7 +289,8 @@ public fixture:
   ./run_test.sh --check   # run all three engines, content-compare to the golden
   ```
   [`.tests/integration/compare_golden.py`](.tests/integration/compare_golden.py) compares *content*
-  (decompressing `.gz`, ignoring VCF headers) so gzip mtimes don't cause false
+  (decompressing `.gz`, ignoring VCF headers, reading `.json` with the commit
+  keys and the log digests left out) so gzip mtimes don't cause false
   diffs. CI (`.github/workflows/pr-validation.yml`) runs exactly this on the NCI
   qxub-runner for every PR. `--check` then runs
   [`.tests/unit/check_qc_tables.py`](.tests/unit/check_qc_tables.py) over the

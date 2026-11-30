@@ -504,6 +504,81 @@ def fake_pileup(w, overrides=None):
     return dirs
 
 
+# The engines' logs, as the module's rules write them for fake_pileup's tree,
+# with the lines a real run writes (cellsnp-lite 1.2.2, the covered-variant
+# scan with samtools 1.22, popscle dsc-pileup) around the facts the run record
+# reads. Logs are not outputs: a finished tree may hold them or not.
+FAKE_LOG_CELLSNP = """[I::main] start time: 2026-01-01 00:00:00
+[W::check_args] Max depth set to maximum value (2147483647)
+[I::main] loading the VCF file for given SNPs ...
+[I::main] fetching {n_records} candidate variants ...
+[I::main] mode 1a: fetch given SNPs in {n_cells} single cells.
+[I::csp_fetch_core][Thread-0] 100.00% SNPs processed.
+[I::main] All Done!
+[I::main] end time: 2026-01-01 00:00:01
+[I::main] time spent: 1 seconds.
+"""
+FAKE_LOG_POPSCLE = """[cramore dsc-pileup] -- Produce pileup of dsc-RNAseq
+
+Available Options
+
+The following parameters are available. Ones with "[]" are in effect:
+           Options for input SAM/BAM/CRAM : --sam [out/popscle/short/cap1/split/{chrom}.bam],
+                                            --tag-group [CB], --tag-UMI [UB],
+                                            --exclude-flag [1796]
+                Options for input VCF/BCF : --vcf [out/popscle/short/cap1/split/{chrom}.vcf.gz],
+                                            --sm, --sm-list
+                           Output Options : --out [out/popscle/short/cap1/by_chrom/{chrom}],
+                                            --sam-verbose [1000000],
+                                            --vcf-verbose [10000], --skip-umi
+   SNP-overlapping Read filtering Options : --cap-BQ [40], --min-BQ [13],
+                                            --min-MQ [20], --min-TD,
+                                            --excl-flag [3844]
+           Cell/droplet filtering options : --group-list [barcodes.tsv.gz],
+                                            --min-total, --min-uniq, --min-snp
+
+Run with --help for more detailed help messages of each argument.
+
+NOTICE [2026/01/01 00:00:00] - Finished loading 4 droplet/cell barcodes to consider
+NOTICE [2026/01/01 00:00:00] - Finished reading {n_markers} markers from the VCF file
+"""
+FAKE_POPSCLE_OPTIONS = {"tag-group": "CB", "tag-UMI": "UB", "exclude-flag": "1796",
+                        "sam-verbose": "1000000", "vcf-verbose": "10000", "cap-BQ": "40",
+                        "min-BQ": "13", "min-MQ": "20", "excl-flag": "3844",
+                        "group-list": "barcodes.tsv.gz"}
+
+
+def fake_logs(w, capture="cap1", platform="short"):
+    """The engines' logs of fake_pileup's tree under outs.logs of w's config:
+    cellsnp (cells and empties), the scan and vartrix, and popscle's 22
+    dsc-pileup logs. Returns {name: path}."""
+    logs = Path(yaml.safe_load(w.path("config.yaml").read_text())["outs"]["logs"])
+    logs = logs if logs.is_absolute() else w.root / logs
+    by_chrom = {c: sum(1 for r in FAKE_POPSCLE_RECORDS if FAKE_PANEL[r - 1][1] == c)
+                for c in ["chr" + str(i) for i in range(1, 23)]}
+    n_loadable = sum(1 for _, _, _, ref, alt, _ in FAKE_PANEL
+                     if len(ref) == 1 and len(alt) == 1)
+    files = {
+        "cellsnp": (logs / f"cellsnp/{platform}/{capture}.log",
+                    FAKE_LOG_CELLSNP.format(n_records=n_loadable, n_cells=len(FAKE_CELLS))),
+        "empties": (logs / f"empties/cellsnp/{platform}/{capture}.log",
+                    FAKE_LOG_CELLSNP.format(n_records=n_loadable,
+                                            n_cells=len(FAKE_EMPTY_UMIS))),
+        "scan": (logs / f"souporcell/{platform}/{capture}/covered_variants.log",
+                 "samtools 1.22\n"),
+        "vartrix": (logs / f"souporcell/{platform}/{capture}/vartrix.log",
+                    "[W::hts_idx_load3] The index file is older than the data file\n"),
+    }
+    for chrom, n in by_chrom.items():
+        files["popscle_" + chrom] = (
+            logs / f"popscle/{platform}/{capture}/dsc_pileup_{chrom}.log",
+            FAKE_LOG_POPSCLE.format(chrom=chrom, n_markers=n))
+    for path, text in files.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return {k: v[0] for k, v in files.items()}
+
+
 # --- The pileup rerun guard ------------------------------------------------------
 # On a finished tree, Snakemake 7.32.4 plans a job again when another job needs
 # one of its outputs that is missing, when an input or the script it runs is
@@ -549,6 +624,8 @@ QC_ALLOWED_RULES = {
     "qc_panel_records",
     "souporcell_scan_depth",  # reads the BAM again; only with qc_scan_depth
     "souporcell_scan_depth_table",
+    "qc_bam_header",
+    "qc_run_record",
 }
 # The QC rules among them that are costly to run again, such as one that reads
 # the BAM: an edit to one, or to a file it runs or reads, would re-run it on
@@ -1349,6 +1426,19 @@ def test_qc_io_writes_json_and_bytes_atomically(w):
     assert sorted(p.name for p in out.iterdir()) == ["a.bin", "r.json", "r2.json"]  # no temporary file
 
 
+def test_qc_io_digests(w):
+    d = _demo_dictionary(w)
+    out = w.path("qc")
+    qc_io.write_table(_demo_frame(), out / "demo.pileup.tsv", dictionary=d)
+    qc_io.write_table(_demo_frame(), out / "demo.pileup.tsv.gz", dictionary=d)
+    want = hashlib.sha256(DEMO_TABLE.encode()).hexdigest()
+    assert qc_io.sha256_bytes(DEMO_TABLE.encode()) == want
+    assert qc_io.sha256_file(out / "demo.pileup.tsv") == want
+    assert qc_io.sha256_file(out / "demo.pileup.tsv.gz") == want   # decompressed content
+    (out / "two.gz").write_bytes(gzip.compress(b"ab") + gzip.compress(b"c"))
+    assert qc_io.sha256_file(out / "two.gz") == qc_io.sha256_bytes(b"abc")  # two members
+
+
 def _naive_text(frame):
     """The text a writer without the table rules would write for `frame`: its
     columns and rows as given, a missing value empty."""
@@ -1609,6 +1699,48 @@ def test_check_qc_tables_passes_good_tables(w):
     if not tables:
         code, out = _check(w, {}, dictionary=qc_schema.DICTIONARY)
         assert code == 0 and "checked 0 table(s), 0 passed: PASS" in out, out
+
+
+def test_qc_io_reads_barcode_axes(w):
+    # The barcode axes in file order; the digest and the line count from one
+    # read.
+    _gz(w.path("list.tsv.gz"), "B-1\nA-1\n0101-1\n")
+    assert qc_io.read_barcode_list(w.path("list.tsv.gz")) == ["B-1", "A-1", "0101-1"]
+    w.path("plain.tsv").write_text("B-1\nA-1")                 # no final line end
+    assert qc_io.read_barcode_list(w.path("plain.tsv")) == ["B-1", "A-1"]
+    _gz(w.path("pileup.cel.gz"), "#DROPLET_ID\tBARCODE\tNUM.READ\tNUM.UMI\tNUM.UMIwSNP\t"
+        "NUM.SNP\n0\tA-1\t3\t2\t1\t1\n1\tNA\t3\t2\t1\t1\n")
+    assert qc_io.read_popscle_barcodes(w.path("pileup.cel.gz")) == ["A-1", "NA"]
+    assert qc_io.sha256_and_lines(w.path("list.tsv.gz")) == (_sha("B-1\nA-1\n0101-1\n"), 3)
+    assert qc_io.sha256_and_lines(w.path("plain.tsv")) == (_sha("B-1\nA-1"), 1)
+
+
+def test_compare_golden_json_skips_commit_keys_and_log_digests(w):
+    record = {"module": "sc_pileup", "git_commit": "aaa", "git_dirty": False,
+              "consumer_commit": "c1",
+              "inputs": {"panel": {"n_records": 12, "git_commit": "x"}},
+              "producer": {"log_sha256": {"a.log": "1"}, "n_logs_read": 1},
+              "tables": [{"n_rows": 3, "git_dirty": True}]}
+    later = {"tables": [{"n_rows": 3}], "git_dirty": True, "module": "sc_pileup",
+             "producer": {"n_logs_read": 1, "log_sha256": {"a.log": "2"}},
+             "inputs": {"panel": {"git_commit": "y", "n_records": 12}}, "git_commit": "bbb"}
+
+    def compare(fresh_record):
+        for d, rec in (("golden", record), ("fresh", fresh_record)):
+            (w.path(d) / "qc").mkdir(parents=True, exist_ok=True)
+            (w.path(d) / "qc/run.json").write_text(json.dumps(rec, indent=2))
+            (w.path(d) / "qc/table.tsv").write_text("capture_id\ncap1\n")
+        res = subprocess.run([sys.executable, str(REPO / ".tests/integration/compare_golden.py"),
+                              str(w.path("golden")), str(w.path("fresh"))],
+                             text=True, capture_output=True)
+        return res.returncode, res.stdout
+
+    code, out = compare(later)   # other commits, log digests, key order and layout: the same
+    assert code == 0 and "OK:      2" in out, out
+    changed = copy.deepcopy(later)
+    changed["inputs"]["panel"]["n_records"] = 13
+    code, out = compare(changed)
+    assert code == 1 and "DIFFER:  qc/run.json" in out, out
 
 
 def _lines_of(text):
@@ -2989,10 +3121,11 @@ def _panel_workdir(w, vcf_text):
 def test_panel_records_fake_panel(w):
     fake_pileup(w)
     # On the finished tree a dry run plans the two panel rules once, beside the
-    # metrics rules and the pileup tables, and nothing that piles.
+    # metrics rules, the pileup tables and the run record, and nothing that piles.
     plan, out = planned_rules(w)
     assert plan == {"all": 1, "capture_metrics": 1, "cohort_metrics": 1,
-                    "collect_pileup_tables": 1, "qc_panel_axis": 1, "qc_panel_records": 1}, out
+                    "collect_pileup_tables": 1, "qc_panel_axis": 1, "qc_panel_records": 1,
+                    "qc_bam_header": 1, "qc_run_record": 1}, out
     paths = _panel_paths(w)
     res = w.snakemake(paths)
     assert _ran(res) == ["qc_panel_axis", "qc_panel_records"], res.stdout + res.stderr
@@ -3616,6 +3749,422 @@ def test_scan_depth_reads_what_the_scan_reads(w):
         write_fake_config(w, override)
         _, images = snakemake_rules(w)
         assert images["souporcell_scan_depth"] == images["souporcell_covered_variants"], images
+
+
+# --------------------------------------------------------------------------- #
+# The run record (rules qc_bam_header and qc_run_record)
+# --------------------------------------------------------------------------- #
+UNAVAILABLE = "unavailable_in_source_run"
+RUN_RECORD_RULES = ["collect_pileup_tables", "qc_bam_header", "qc_panel_axis",
+                    "qc_panel_records", "qc_run_record"]
+
+
+def _run_json(w, capture="cap1", platform="short"):
+    return _panel_paths(w, capture, platform)[0].parent / "run.json"
+
+
+def _record(w, extra=()):
+    """Run the run record and the QC rules it needs on w's tree, no other rule
+    (the target first, since --allowed-rules takes every word after it);
+    (record, the rules that ran)."""
+    res = w.snakemake(extra=[str(_run_json(w)), *extra, "--allowed-rules", *RUN_RECORD_RULES])
+    return json.loads(_run_json(w).read_text()), _ran(res)
+
+
+def _capture_file(w, column, capture="cap1"):
+    """A capture's file as captures.csv gives it, resolved against w's folder."""
+    caps = pd.read_csv(w.path("captures.csv"), dtype=str).set_index("capture_id")
+    return w.root / caps.loc[capture, column]
+
+
+def _rewrite_input(path, write):
+    """Write a new file at `path` (a link is replaced by a file), newer than
+    the outputs made from it."""
+    path = Path(path)
+    if path.is_symlink():
+        path.unlink()
+    write(path)
+
+
+def _file_bytes(path):
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        return fh.read()
+
+
+def _file_sha(path):
+    return hashlib.sha256(_file_bytes(path)).hexdigest()
+
+
+def _compare_golden():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "compare_golden", REPO / ".tests/integration/compare_golden.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_run_record_fake_tree(w):
+    dirs = fake_pileup(w)
+    rec, ran = _record(w)
+    assert ran == RUN_RECORD_RULES, ran
+    assert sorted(rec) == ["capture_id", "collector", "module", "platform", "products",
+                           "qc_files", "run_id", "tables", "units_version"], sorted(rec)
+    assert (rec["module"], rec["units_version"], rec["capture_id"], rec["platform"]) == (
+        "sc_pileup", 1, "cap1", "short")
+    assert re.fullmatch(r"[0-9a-f]{16}", rec["run_id"]), rec["run_id"]
+    # The collector: the config as resolved, written as configured.
+    col = rec["collector"]
+    assert re.fullmatch(r"[0-9a-f]{40}|unavailable", col["git_commit"]), col["git_commit"]
+    assert col["git_dirty"] in (True, False) or col["git_dirty"].startswith("unavailable: ")
+    assert col["consumer_commit"] == "not_supplied"
+    cfg = col["config"]
+    assert cfg["engines"] == ["cellsnp", "popscle", "souporcell"], cfg
+    assert cfg["barcode_sets"] == ["cells", "empties"] and cfg["panel_kind"] == "germline"
+    assert cfg["inputs"]["sites_vcf"] == str(yaml.safe_load(
+        w.path("config.yaml").read_text())["deps"]["sites_vcf"]), cfg["inputs"]
+    assert cfg["parameters"]["cellsnp"]["bam"] == "capture_bam"
+    assert cfg["parameters"]["souporcell"]["min_cov"] == 2
+    assert cfg["parameters"]["empties"]["umi_window"] == FAKE_UMI_WINDOW
+    assert cfg["containers"]["cellsnp"] == BASE_CONFIG["containers"]["cellsnp"]
+    # The panel: copied from panel.pileup.json, with its header's and its
+    # records' contig order.
+    panel_json = json.loads(_panel_paths(w)[2].read_text())
+    pan = rec["products"]["panel"]
+    for k in ["n_records", "n_samples", "site_axis_sha256", "panel_samples_sha256",
+              "panel_records_sha256", "bcftools_version"]:
+        assert pan[k] == panel_json[k], k
+    assert pan["panel_records_source"] == "rebuilt"
+    assert pan["record_contig_order"] == ["chr1", "chr2"] and pan["contigs_in_one_block_each"]
+    assert pan["n_vcf_header_contigs"] == 2
+    assert pan["vcf_header_contig_list_sha256"] == _sha("chr1\nchr2\n")
+    assert pan["n_records_cellsnp_loadable"] == 10
+    # The BAM: its header without samtools' own @PG line.
+    bam = rec["products"]["bam"]
+    header = sh(f"samtools view -H --no-PG {_capture_file(w, 'bam')}").stdout
+    assert bam["header_sha256"] == _sha(header) and bam["n_contigs"] == 2, bam
+    assert bam["contig_list_sha256"] == _sha("chr1\nchr2\n")
+    assert bam["vcf_header_contig_order_matches_bam"] is True
+    assert bam["n_vcf_header_contigs_in_bam"] == 2
+    assert bam["record_contig_order_matches_bam"] is True and bam["record_contigs_not_in_bam"] == []
+    assert bam["object_id"] == "not_supplied"
+    # Each barcode set: its list, and each engine's files and axes.
+    sets = rec["products"]["barcode_sets"]
+    assert sorted(sets) == ["cells", "empties"]
+    cells = sets["cells"]
+    assert cells["barcode_list"]["n_barcodes"] == 4
+    assert cells["barcode_list"]["barcode_axis_sha256"] == _sha("".join(b + "\n" for b in FAKE_CELLS))
+    assert cells["barcode_list"]["barcode_members_sha256"] == _sha(
+        "".join(b + "\n" for b in sorted(FAKE_CELLS)))
+    assert sorted(cells["engines"]) == ["cellsnp", "popscle", "souporcell"]
+    want = {"cellsnp": (dirs["cellsnp"], len(FAKE_CELLSNP_RECORDS), "sorted"),
+            "souporcell": (dirs["souporcell"], len(FAKE_SCAN_RECORDS), "same"),
+            "popscle": (dirs["popscle"], len(FAKE_POPSCLE_RECORDS), "sorted")}
+    for engine, (d, n_rows, order) in want.items():
+        e = cells["engines"][engine]
+        on_disk = sorted(p.name for p in d.iterdir() if p.is_file())
+        assert sorted(e["files"]) == on_disk, (engine, sorted(e["files"]), on_disk)
+        for name, f in e["files"].items():
+            assert f["sha256"] == _file_sha(d / name), (engine, name)
+        assert e["row_axis"]["n_rows"] == n_rows, (engine, e["row_axis"])
+        ax = e["barcode_axis"]
+        assert (ax["order_against_list"], ax["members_equal_list"], ax["n_barcodes"]) == (
+            order, True, 4), (engine, ax)
+        for m in e["matrices"].values():
+            assert m["rows_equal_row_axis"] and m["cols_equal_barcode_axis"], (engine, m)
+            assert m["entries_equal_lines"], (engine, m)
+    assert sorted(cells["engines"]["cellsnp"]["matrices"]) == [
+        "cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx", "cellSNP.tag.OTH.mtx"]
+    assert sorted(cells["engines"]["souporcell"]["matrices"]) == ["alt.mtx", "ref.mtx"]
+    emp = sets["empties"]
+    assert emp["barcode_list"]["source"] == "select_empty_barcodes"
+    assert sorted(emp["engines"]) == ["cellsnp"]
+    assert emp["engines"]["cellsnp"]["row_axis"]["n_rows"] == len(FAKE_EMPTY_RECORDS)
+    assert emp["engines"]["cellsnp"]["barcode_axis"]["members_equal_list"] is True
+    # The tree's logs are placeholders, not the engines' own: each is read and
+    # digested under its file name, and no producer fact comes from it.
+    for s in sets.values():
+        for engine, e in s["engines"].items():
+            p = e["producer"]
+            assert p["n_logs_read"] == p["n_logs_expected"] == len(p["log_sha256"]), (engine, p)
+            assert (p["version"], p["options"], p["bam"]) == (UNAVAILABLE,) * 3, (engine, p)
+            assert set(p["from_logs"].values()) == {UNAVAILABLE}, (engine, p)
+    assert cells["engines"]["popscle"]["producer"]["n_logs_expected"] == 22
+    assert sorted(cells["engines"]["souporcell"]["producer"]["log_sha256"]) == [
+        "covered_variants.log", "vartrix.log"]
+    assert sorted(emp["engines"]["cellsnp"]["producer"]["log_sha256"]) == ["cap1.log"]
+    # The tables, with their rows, digests and domains; no other QC file is
+    # declared without qc_scan_depth.
+    qc = _panel_paths(w)[0].parent
+    domains = {"panel_records.pileup.tsv.gz": "panel_records",
+               "panel_samples.pileup.tsv": "panel_samples",
+               "matrices.pileup.tsv": "engine_matrices",
+               "cells.pileup.tsv.gz": "predemux_cells",
+               "empties/matrices.pileup.tsv": "engine_matrices",
+               "empties/cells.pileup.tsv.gz": "empties"}
+    assert rec["tables"] == {
+        rel: {"n_rows": _file_bytes(qc / rel).count(b"\n") - 1, "domain": domain,
+              "sha256": _file_sha(qc / rel)} for rel, domain in domains.items()}, rec["tables"]
+    assert rec["tables"]["panel_records.pileup.tsv.gz"]["n_rows"] == 12
+    assert rec["qc_files"] == {}
+    # Written with qc_io.write_json; the BAM header is temporary and gone.
+    assert _run_json(w).read_text() == json.dumps(rec, sort_keys=True, indent=2) + "\n"
+    assert not (qc / "bam_header.sam").exists()
+    # Two runs on one tree write the same bytes.
+    first = _run_json(w).read_bytes()
+    time.sleep(1.1)
+    _, ran = _record(w, ["--forcerun=qc_run_record"])
+    assert ran == ["qc_bam_header", "qc_run_record"] and _run_json(w).read_bytes() == first, ran
+    assert assert_qc_tables_pass(*(qc / rel for rel in domains)) == 6
+
+
+def test_run_record_reads_kept_logs(w):
+    # With the engines' logs on the tree, the record states what each log gives.
+    fake_pileup(w)
+    fake_logs(w)
+    rec, _ = _record(w)
+    cells = rec["products"]["barcode_sets"]["cells"]["engines"]
+    cs = cells["cellsnp"]["producer"]
+    assert (cs["n_logs_expected"], cs["n_logs_read"], sorted(cs["log_sha256"])) == (
+        1, 1, ["cap1.log"]), cs
+    assert cs["from_logs"] == {"n_candidate_variants": 10, "n_barcodes": 4,
+                               "max_depth_unlimited": True, "finished": True,
+                               "n_candidate_variants_equal_panel_loadable": True}, cs
+    assert (cs["version"], cs["options"], cs["bam"]) == (UNAVAILABLE,) * 3   # 1.2.2 logs none
+    so = cells["souporcell"]["producer"]
+    assert so["n_logs_read"] == 2 and so["from_logs"] == {"scan_samtools_version": "1.22"}, so
+    assert so["version"] == UNAVAILABLE
+    ps = cells["popscle"]["producer"]
+    assert (ps["n_logs_expected"], ps["n_logs_read"]) == (22, 22), ps
+    assert ps["options"] == FAKE_POPSCLE_OPTIONS, ps["options"]
+    assert ps["from_logs"] == {"n_markers_read": len(FAKE_POPSCLE_RECORDS),
+                               "options_agree_across_logs": True}, ps
+    assert ps["bam"] == UNAVAILABLE
+    emp = rec["products"]["barcode_sets"]["empties"]["engines"]["cellsnp"]["producer"]
+    assert emp["from_logs"]["n_barcodes"] == len(FAKE_EMPTY_UMIS), emp
+    # A log is not an input: removing one plans nothing, and a forced run says so.
+    logs = fake_logs(w)
+    logs["cellsnp"].unlink()
+    plan, out = planned_rules(w)
+    assert "qc_run_record" not in plan and "qc_bam_header" not in plan, out
+    rec, _ = _record(w, ["--forcerun=qc_run_record"])
+    cs = rec["products"]["barcode_sets"]["cells"]["engines"]["cellsnp"]["producer"]
+    assert cs["n_logs_read"] == 0 and cs["from_logs"]["n_candidate_variants"] == UNAVAILABLE
+    assert cs["from_logs"]["n_candidate_variants_equal_panel_loadable"] == UNAVAILABLE
+    # A tree with no log at all, as a copy tracked by DVC often is.
+    shutil.rmtree(_config_path(w, "outs", "logs"))
+    rec, _ = _record(w, ["--forcerun=qc_run_record"])
+    for s in rec["products"]["barcode_sets"].values():
+        for engine, e in s["engines"].items():
+            p = e["producer"]
+            assert p["n_logs_read"] == 0 and p["log_sha256"] == {}, (engine, p)
+            assert set(p["from_logs"].values()) == {UNAVAILABLE}, (engine, p)
+    # The real cellsnp-lite of the unit environment writes a log the record reads.
+    target = _config_path(w, "outs", "root") / "cellsnp/short/cap1/cellSNP.tag.AD.mtx"
+    w.snakemake([target], extra=["--forcerun=cellsnp_pileup"])
+    rec, _ = _record(w)
+    cs = rec["products"]["barcode_sets"]["cells"]["engines"]["cellsnp"]["producer"]
+    assert cs["from_logs"]["n_candidate_variants"] == 10, cs
+    assert cs["from_logs"]["n_candidate_variants_equal_panel_loadable"] is True, cs
+
+
+def test_run_record_digest_controls(w):
+    # Each control changes the digest that names it, and run_id.
+    fake_pileup(w)
+    base, _ = _record(w)
+
+    def again(vcf_lines=None, samples=FAKE_SAMPLES, barcodes=None, contigs=FAKE_CONTIGS):
+        """The record after new inputs at the configured paths: the site VCF
+        (and its index) with its header's ##contig lines in the order of
+        `contigs`, the barcode list."""
+        time.sleep(1.1)
+        if vcf_lines is not None:
+            src = w.path("control.vcf")
+            header = _vcf_header().replace("\t".join(FAKE_SAMPLES), "\t".join(samples))
+            header = header.replace("".join(f"##contig=<ID={c},length={n}>\n"
+                                            for c, n in FAKE_CONTIGS.items()),
+                                    "".join(f"##contig=<ID={c},length={n}>\n"
+                                            for c, n in contigs.items()))
+            src.write_text(header + "".join(ln + "\n" for ln in vcf_lines))
+            _rewrite_input(_config_path(w, "deps", "sites_vcf"), lambda p: sh(
+                f"bcftools view --no-version -Oz -o {p} {src} && bcftools index -f {p}"))
+        if barcodes is not None:
+            _rewrite_input(_capture_file(w, "barcodes"),
+                     lambda p: _gz(p, "".join(b + "\n" for b in barcodes)))
+        rec, _ = _record(w)
+        return rec
+
+    lines = [_vcf_line(i) for i in range(1, len(FAKE_PANEL) + 1)]
+    bp = base["products"]["panel"]
+    # One sample's genotypes replaced.
+    rec = again([ln.rsplit("\t", 1)[0] + "\t0/0" for ln in lines])
+    p = rec["products"]["panel"]
+    assert p["panel_records_sha256"] != bp["panel_records_sha256"]
+    assert (p["site_axis_sha256"], p["panel_samples_sha256"]) == (
+        bp["site_axis_sha256"], bp["panel_samples_sha256"])
+    assert rec["run_id"] != base["run_id"]
+    # Two sample columns swapped, with their genotypes.
+    swapped = ["\t".join(f[:9] + [f[10], f[9], f[11]]) for f in (ln.split("\t") for ln in lines)]
+    rec = again(swapped, samples=[FAKE_SAMPLES[1], FAKE_SAMPLES[0], FAKE_SAMPLES[2]])
+    p = rec["products"]["panel"]
+    assert p["panel_samples_sha256"] != bp["panel_samples_sha256"]
+    assert p["panel_records_sha256"] != bp["panel_records_sha256"]
+    assert p["site_axis_sha256"] == bp["site_axis_sha256"] and rec["run_id"] != base["run_id"]
+    # The barcodes reordered, with the same members: the ordered digest moves,
+    # the member digest does not, and souporcell's axis (in the old order) is
+    # now in neither the list's order nor byte order.
+    rec = again(lines, barcodes=FAKE_CELLS[::-1])
+    bl, bbl = rec["products"]["barcode_sets"]["cells"]["barcode_list"], \
+        base["products"]["barcode_sets"]["cells"]["barcode_list"]
+    assert bl["barcode_axis_sha256"] != bbl["barcode_axis_sha256"]
+    assert bl["barcode_members_sha256"] == bbl["barcode_members_sha256"]
+    ax = rec["products"]["barcode_sets"]["cells"]["engines"]["souporcell"]["barcode_axis"]
+    assert (ax["order_against_list"], ax["members_equal_list"]) == ("other", True), ax
+    assert rec["run_id"] != base["run_id"]
+    # The two contig orders, each against the BAM's chr1, chr2. The header
+    # lists chr2 first, as popscle refuses, over records in the BAM's order;
+    # then the header in the BAM's order over chr2's records first.
+    bb = base["products"]["bam"]
+    assert (bb["vcf_header_contig_order_matches_bam"], bb["record_contig_order_matches_bam"]) \
+        == (True, True), bb
+    rec = again(lines, barcodes=FAKE_CELLS, contigs={"chr2": 1000, "chr1": 1000})
+    b, p = rec["products"]["bam"], rec["products"]["panel"]
+    assert (b["vcf_header_contig_order_matches_bam"], b["record_contig_order_matches_bam"]) \
+        == (False, True), b
+    assert p["vcf_header_contig_list_sha256"] == _sha("chr2\nchr1\n") and p["n_vcf_header_contigs"] == 2
+    assert p["panel_records_sha256"] == bp["panel_records_sha256"] and rec["run_id"] != base["run_id"]
+    chr2_first = [ln for ln in lines if ln.startswith("chr2\t")] + \
+        [ln for ln in lines if ln.startswith("chr1\t")]
+    rec = again(chr2_first, barcodes=FAKE_CELLS)
+    b, p = rec["products"]["bam"], rec["products"]["panel"]
+    assert (b["vcf_header_contig_order_matches_bam"], b["record_contig_order_matches_bam"]) \
+        == (True, False), b
+    assert p["record_contig_order"] == ["chr2", "chr1"] and p["contigs_in_one_block_each"], p
+    # Back to the base inputs: the base record again, byte for byte.
+    rec = again(lines, barcodes=FAKE_CELLS)
+    assert rec == base
+    # A configured path is kept in the record and left out of run_id, since
+    # each file it names is named by its digest; a parameter is not.
+    sys.path.insert(0, str(SCRIPTS))
+    import qc_run_record
+    moved = copy.deepcopy(base)
+    cfg = moved["collector"]["config"]
+    cfg["inputs"] = {k: "/elsewhere/" + k for k in cfg["inputs"]}
+    cfg["panel"]["common_sites"] = "/elsewhere/common_sites.vcf.gz"
+    assert moved != base and qc_run_record.run_id(moved) == base["run_id"]
+    cfg["parameters"]["souporcell"]["min_cov"] += 1
+    assert qc_run_record.run_id(moved) != base["run_id"]
+
+
+def test_run_record_golden_skips_commit_keys_and_log_digests(w):
+    # The golden comparison leaves out git_commit, git_dirty, consumer_commit
+    # and the log digests, and sees a change to any other value of the record.
+    fake_pileup(w)
+    rec, _ = _record(w)
+    cg = _compare_golden()
+    path = w.path("run.json")
+
+    def key(obj):
+        path.write_text(json.dumps(obj))
+        return cg.content_key(path)
+
+    base = key(rec)
+    other = copy.deepcopy(rec)
+    other["collector"].update(git_commit="0" * 40, git_dirty=True, consumer_commit="abc")
+    producer = other["products"]["barcode_sets"]["cells"]["engines"]["cellsnp"]["producer"]
+    producer["log_sha256"] = {"cap1.log": "0" * 64}
+    assert key(other) == base
+
+    def leaves(obj, at=()):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                yield from leaves(v, at + (k,))
+        elif isinstance(obj, list) and obj:
+            for i, v in enumerate(obj):
+                yield from leaves(v, at + (i,))
+        else:
+            yield at
+
+    n = 0
+    for at in leaves(rec):
+        changed = copy.deepcopy(rec)
+        parent = changed
+        for k in at[:-1]:
+            parent = parent[k]
+        parent[at[-1]] = "changed" if parent[at[-1]] != "changed" else "other"
+        skipped = at[-1] in ("git_commit", "git_dirty", "consumer_commit") or "log_sha256" in at
+        assert (key(changed) == base) == skipped, at
+        n += 1
+    assert n > 100, n
+
+
+def test_run_record_one_engine_and_supplied_ids(w):
+    # One engine, cells only, a consumer commit from the config and a BAM object
+    # id from the captures sheet, each written as given.
+    fake_pileup(w, {"engines": ["cellsnp"], "barcode_sets": ["cells"],
+                    "consumer_commit": "0123abc"})
+    caps = pd.read_csv(w.path("captures.csv"), dtype=str)
+    rows = [dict(caps.iloc[0], bam_object_id="md5:00ff")]
+    w.write_captures(rows, list(caps.columns) + ["bam_object_id"])
+    rec, ran = _record(w)
+    assert ran == RUN_RECORD_RULES, ran
+    assert rec["collector"]["config"]["engines"] == ["cellsnp"]
+    assert rec["collector"]["consumer_commit"] == "0123abc"
+    assert rec["products"]["bam"]["object_id"] == "md5:00ff"
+    sets = rec["products"]["barcode_sets"]
+    assert sorted(sets) == ["cells"] and sorted(sets["cells"]["engines"]) == ["cellsnp"]
+    assert "souporcell" not in rec["collector"]["config"]["parameters"]
+    # The consumer commit is read at run time: a new value plans nothing.
+    write_fake_config(w, {"engines": ["cellsnp"], "barcode_sets": ["cells"],
+                          "consumer_commit": "4567def"})
+    plan, out = planned_rules(w)
+    assert "qc_run_record" not in plan and "qc_bam_header" not in plan, out
+
+
+def test_run_record_lists_scan_depth_files(w):
+    # Under qc_scan_depth the scan-depth table is a declared table and its JSON
+    # a declared QC file, listed with their digests; for a capture the souporcell
+    # engine does not run on, neither is declared.
+    fake_pileup(w, {"qc_scan_depth": True})
+    w.snakemake(extra=[str(_run_json(w)), "--allowed-rules", *RUN_RECORD_RULES,
+                       *SCAN_DEPTH_RULES])
+    rec = json.loads(_run_json(w).read_text())
+    _, table, check = _scan_paths(w)
+    assert rec["tables"]["panel_records.pileup.scan.tsv.gz"] == {
+        "n_rows": 0, "domain": "panel_records_with_depth", "sha256": _file_sha(table)}, rec["tables"]
+    assert rec["qc_files"] == {"panel_records.pileup.scan.json": {"sha256": _file_sha(check)}}
+    write_fake_config(w, {"qc_scan_depth": True, "engines": ["cellsnp", "popscle"]})
+    plan, out = planned_rules(w)
+    assert not set(plan) & set(SCAN_DEPTH_RULES), out
+    rec, _ = _record(w)
+    assert "panel_records.pileup.scan.tsv.gz" not in rec["tables"] and rec["qc_files"] == {}
+
+
+def test_run_record_module_commit(w):
+    # git_commit and git_dirty from the module's own checkout, and "unavailable"
+    # for a folder that is not the top of one, with the reason in git_dirty.
+    sys.path.insert(0, str(SCRIPTS))
+    import qc_run_record
+    repo = w.path("repo")
+    repo.mkdir()
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL="/dev/null")
+    for cmd in ["git init -q .", "git config core.hooksPath /dev/null",
+                "touch a.txt", "git add a.txt", "git commit -q -m one"]:
+        subprocess.run(cmd, shell=True, cwd=repo, check=True, env=env)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True,
+                          capture_output=True, check=True).stdout.strip()
+    assert qc_run_record.module_commit(str(repo)) == (head, False)
+    (repo / "untracked.txt").write_text("x\n")
+    assert qc_run_record.module_commit(str(repo)) == (head, False)   # untracked: not dirty
+    (repo / "a.txt").write_text("edited\n")
+    assert qc_run_record.module_commit(str(repo)) == (head, True)
+    (repo / "sub").mkdir()
+    assert qc_run_record.module_commit(str(repo / "sub")) == (
+        "unavailable", "unavailable: not the top of a git checkout")
+    assert qc_run_record.module_commit(str(w.path("not_a_repo"))) == (
+        "unavailable", "unavailable: git could not read the checkout")
 
 
 # --------------------------------------------------------------------------- #
