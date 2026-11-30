@@ -122,6 +122,11 @@ everything from assignment → relabel → consensus → aggregate → report.
    the right pileup dir (default `short` until long-read lands).
 4. **Frozen DVC stages**: rebuild both in one coordinated pass; `dvc repro`
    deletes then rebuilds `data/snp/demux`.
-5. **barcodes consistency**: every engine's barcodes derive from the same
-   filtered `barcodes.tsv.gz`, so cell axes stay aligned across cellSNP
-   (`samples.tsv`), souporcell (`barcodes.tsv`), and popscle (`cel`).
+5. **barcodes consistency**: every engine reads the same filtered
+   `barcodes.tsv.gz`. cellSNP (`samples.tsv`) and souporcell (`barcodes.tsv`)
+   list every barcode in it. popscle (`cel`) lists a barcode only when at least
+   one of its reads on chr1 to chr22 passes `--min-MQ` and `--excl-flag`, so a
+   barcode without such a read is missing there. The orders differ too: cellSNP
+   sorts the barcodes, souporcell keeps the order of the input list, and the
+   merged `cel` numbers its barcodes with its own `#DROPLET_ID`. Join per-cell
+   values across engines on the barcode, not on the column or row number.

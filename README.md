@@ -61,10 +61,16 @@ Pointing the engines at a somatic (Track A) site VCF instead of a germline demux
 panel? Set `panel_kind: somatic` (globally, or per capture with a `panel_kind`
 column in `captures.csv`). Two guards then apply:
 
-- The germline-only panel filters are refused at DAG build. `panel.informative`
-  keeps only sites polymorphic among the pool's genotypes and
-  `panel.common_sites` restricts to a common-SNP backbone, so either would
-  silently delete most somatic sites. The same goes for `panel.build_in_workflow`.
+- The germline-only panel settings `panel.build_in_workflow`,
+  `panel.informative` and `panel.common_sites` are refused at DAG build.
+  `panel.informative` keeps only sites polymorphic among the pool's genotypes
+  and `panel.common_sites` restricts to a common-SNP backbone, so either would
+  silently delete most somatic sites. Both act only on the panel that
+  `panel.build_in_workflow` cuts from `deps.sites_vcf`. Without
+  `panel.build_in_workflow` the engines read the VCF named by a `sites_vcf`
+  column or by `deps.sites_vcf` directly, and neither filter touches it. The
+  refusal applies in every mode, and `panel.informative` defaults to true, so a
+  somatic run sets it to false even when it piles at a given VCF.
 - Before piling up, the site VCF's records are classified. cellSNP-lite piles up
   biallelic SNVs only, so indels, MNVs, multiallelic and symbolic records only
   inflate the apparent "unreachable" fraction. Their counts go to the log and to
@@ -134,13 +140,15 @@ short-read only for now.
 
 Each engine wraps a well-established single-cell genotyping tool, each run in its
 own focused container (public biocontainers / the souporcell image; see
-`config.yaml` `containers:`), pinned to the versions the original `Demuxafy.sif`
-shipped. The one exception is the souporcell engine's covered-variant scan, which
-runs in `containers.samtools_depth` (optional; samtools 1.22 by default) and
-writes the same records as souporcell's samtools 1.9 + bedtools pass. samtools
-1.15 gives the same output 11 to 38 times more slowly on panels of about
-200,000 sites and 13 per cent more slowly on a 6-million-site panel; 1.16 to
-1.21 were not timed:
+`config.yaml` `containers:`). The cellsnp, popscle, samtools and bcftools images
+carry the versions the original all-in-one `Demuxafy.sif` shipped. Two images
+differ from it. The souporcell image carries vartrix 1.1.22, minimap2 2.26 and
+samtools 1.9, where `Demuxafy.sif` carries vartrix 1.1.3, minimap2 2.7 and
+samtools 1.15. The souporcell engine's covered-variant scan runs in
+`containers.samtools_depth` (optional; samtools 1.22 by default) and writes the
+same records as souporcell's samtools 1.9 + bedtools pass. samtools 1.15 gives
+the same output 11 to 38 times more slowly on panels of about 200,000 sites and
+13 per cent more slowly on a 6-million-site panel; 1.16 to 1.21 were not timed:
 
 1. **cellSNP-lite** — the `cellsnp` engine; per-cell REF/ALT/OTH pileup at the
    site VCF. [docs](https://cellsnp-lite.readthedocs.io/) | [paper](https://doi.org/10.1093/bioinformatics/btab358) | [GitHub](https://github.com/single-cell-genetics/cellSNP-lite)
