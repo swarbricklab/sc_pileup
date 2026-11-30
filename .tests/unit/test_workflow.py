@@ -30,6 +30,7 @@ import tokenize
 import traceback
 from pathlib import Path
 
+import pandas as pd
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -37,6 +38,14 @@ HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
 BASE_CONFIG = yaml.safe_load((HERE / "config.yaml").read_text())
 HEAVY_RULES_TSV = HERE / "heavy_rules.tsv"
+SCRIPTS = REPO / "workflow" / "scripts"
+
+# The QC modules, imported by name as a QC script imports them (Snakemake puts
+# the script's folder on sys.path), and the table check beside this file.
+sys.path[:0] = [str(SCRIPTS), str(HERE)]
+import check_qc_tables  # noqa: E402
+import qc_io  # noqa: E402
+import qc_schema  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -1170,6 +1179,441 @@ def test_fake_pileup_is_consistent(w):
         sum(x[1] for x in so_umis)) == (11, 4, 20, 10), s
     assert m.loc[("popscle", "cells")]["n_sites"] == len(FAKE_POPSCLE_RECORDS)
     assert m.loc[("cellsnp", "empties")]["n_cells"] == 3
+
+
+# --------------------------------------------------------------------------- #
+# QC tables: the writer and reader (workflow/scripts/qc_io.py), their rules
+# (qc_schema.py) and the table check (check_qc_tables.py)
+# --------------------------------------------------------------------------- #
+def assert_qc_tables_pass(*paths, dictionary=None):
+    """Run the QC table check over `paths` (tables or folders) and fail with its
+    report unless every table passes. Returns the number of tables checked."""
+    report = io.StringIO()
+    n, n_problems = check_qc_tables.check_paths(
+        [str(p) for p in paths], dictionary or check_qc_tables.DICTIONARY, out=report)
+    assert n_problems == 0, report.getvalue()
+    return n
+
+
+DEMO_COLUMNS = [  # (table, column, key_position, type, unit, numerator, denominator, values)
+    ("demo.pileup", "capture_id", "1", "id", "capture", "", "", ""),
+    ("demo.pileup", "pileup_engine", "2", "category", "capture", "", "",
+     "cellsnp|popscle|souporcell"),
+    ("demo.pileup", "cellsnp_row", "3", "int", "site", "", "", ""),
+    ("demo.pileup", "vartrix_row", "3", "int", "site", "", "", ""),
+    ("demo.pileup", "panel_sample", "", "id", "sample", "", "", ""),
+    ("demo.pileup", "n_umi", "", "int", "site", "UMIs", "", ""),
+    ("demo.pileup", "share_alt", "", "float", "site", "ALT UMIs", "UMIs", ""),
+    ("demo.pileup", "is_multirecord_pos", "", "bool", "site", "", "", ""),
+    ("demo.pileup", "status_raw", "", "id", "site", "", "", ""),
+    ("pairs.pileup", "capture_id", "1", "id", "capture", "", "", ""),
+    ("pairs.pileup", "panel_sample_1", "2", "id", "sample pair", "", "", ""),
+    ("pairs.pileup", "panel_sample_2", "3", "id", "sample pair", "", "", ""),
+    ("pairs.pileup", "n_sites", "", "int", "sample pair", "sites", "", ""),
+]
+DEMO_DICTIONARY = "".join("\t".join(row) + "\n" for row in [
+    qc_schema.REQUIRED_COLUMNS + qc_schema.OPTIONAL_COLUMNS] + [
+    [t, c, k, ty, u, num, den, "", "test", "A test column.", v]
+    for t, c, k, ty, u, num, den, v in DEMO_COLUMNS])
+DEMO_TABLE = "".join("\t".join(row) + "\n" for row in [
+    ["capture_id", "pileup_engine", "cellsnp_row", "vartrix_row", "panel_sample",
+     "n_umi", "share_alt", "is_multirecord_pos", "status_raw"],
+    ["cap1", "cellsnp", "2", "", "", "", "", "", ""],
+    ["cap1", "cellsnp", "10", "", "0102", "0", "0.333333", "false", "ok"],
+    ["cap1", "souporcell", "", "2", "0101", "3", "0.5", "true", "NA"],
+    ["cap1", "souporcell", "", "10", "0103", "12", "0", "true", "NA"],
+])
+DEMO_PAIRS = "".join("\t".join(row) + "\n" for row in [
+    ["capture_id", "panel_sample_1", "panel_sample_2", "n_sites"],
+    ["cap1", "0101", "0102", "7"],
+    ["cap1", "0101", "0103", "0"],
+])
+
+
+def _demo_dictionary(w, text=DEMO_DICTIONARY):
+    p = w.path("qc_columns.tsv")
+    p.write_text(text)
+    return p
+
+
+def _demo_frame():
+    # rows out of order, ints as floats with NaN, a -0.0: the writer sorts and
+    # formats them
+    return pd.DataFrame({
+        "capture_id": ["cap1"] * 4,
+        "pileup_engine": ["souporcell", "cellsnp", "cellsnp", "souporcell"],
+        "cellsnp_row": [None, 10, 2, None],
+        "vartrix_row": [10, None, None, 2],
+        "panel_sample": ["0103", "0102", None, "0101"],
+        "n_umi": [12, 0, None, 3],
+        "share_alt": [-0.0, 1 / 3, None, 0.5],
+        "is_multirecord_pos": [True, False, None, True],
+        "status_raw": ["NA", "ok", "", "NA"],
+    })
+
+
+def _pairs_frame():
+    return pd.DataFrame({"capture_id": ["cap1", "cap1"], "panel_sample_1": ["0101", "0101"],
+                         "panel_sample_2": ["0103", "0102"], "n_sites": [0, 7]})
+
+
+def test_qc_io_writes_deterministic_tables(w):
+    d = _demo_dictionary(w)
+    out = w.path("qc")
+    df = _demo_frame()
+    assert qc_io.write_table(df, out / "demo.pileup.tsv", dictionary=d) == 4
+    assert (out / "demo.pileup.tsv").read_text() == DEMO_TABLE
+    qc_io.write_table(df.iloc[::-1], out / "demo.pileup.tsv.gz", dictionary=d)
+    gz = (out / "demo.pileup.tsv.gz").read_bytes()
+    assert gz[3] == 0 and gz[4:8] == b"\0\0\0\0", gz[:10]   # no name, mtime 0
+    assert gzip.decompress(gz).decode() == DEMO_TABLE
+    time.sleep(1.1)
+    qc_io.write_table(df, out / "demo.pileup.tsv.gz", dictionary=d)
+    assert (out / "demo.pileup.tsv.gz").read_bytes() == gz    # same bytes later
+    # Text held as pandas' string dtype (as pandas 3 holds it) writes the same.
+    again = w.path("again") / "demo.pileup.tsv"
+    text_cols = ["capture_id", "pileup_engine", "panel_sample", "status_raw"]
+    qc_io.write_table(df.astype({c: "string" for c in text_cols}), again, dictionary=d)
+    assert again.read_text() == DEMO_TABLE
+    # So does a frame whose index repeats a label: the writer goes by position.
+    qc_io.write_table(df.set_axis([5, 5, 7, 7]), again, dictionary=d)
+    assert again.read_text() == DEMO_TABLE
+    assert qc_io.write_table(_pairs_frame(), out / "pairs.pileup.tsv", dictionary=d) == 2
+    assert (out / "pairs.pileup.tsv").read_text() == DEMO_PAIRS
+    assert qc_io.write_table(df.iloc[:0], again, dictionary=d) == 0
+    assert again.read_text() == DEMO_TABLE.split("\n")[0] + "\n"
+    assert sorted(p.name for p in out.iterdir()) == [
+        "demo.pileup.tsv", "demo.pileup.tsv.gz", "pairs.pileup.tsv"]
+    assert assert_qc_tables_pass(out, dictionary=d) == 3
+    back = qc_io.read_table(out / "demo.pileup.tsv.gz", dictionary=d)
+    assert back["panel_sample"].tolist() == ["", "0102", "0101", "0103"]  # text, zeros kept
+    assert str(back["n_umi"].dtype) == "Int64" and back["n_umi"].isna().tolist() == [True] + [False] * 3
+    assert str(back["is_multirecord_pos"].dtype) == "boolean"
+    assert back["status_raw"].tolist() == ["", "ok", "NA", "NA"]
+    qc_io.write_table(back, again, dictionary=d)
+    assert again.read_text() == DEMO_TABLE                      # read, write: same text
+
+
+def _naive_text(frame):
+    """The text a writer without the table rules would write for `frame`: its
+    columns and rows as given, a missing value empty."""
+    lines = ["\t".join(frame.columns)]
+    for row in frame.itertuples(index=False):
+        lines.append("\t".join("" if pd.isna(v) else str(v) for v in row))
+    return "\n".join(lines) + "\n"
+
+
+# Faulty frames, each with what the check reports on the table a writer without
+# the rules would write, and what qc_io.write_table says when it refuses it.
+# (what, table, change to the frame, the check's problem, the writer's message)
+WRITER_AND_CHECK_REFUSE = [
+    ("a category word not listed", "demo.pileup",
+     lambda f: f.assign(pileup_engine=["vartrix", "cellsnp", "cellsnp", "souporcell"]),
+     "category word not listed", "category word the dictionary does not list"),
+    ("an id written None (astype(str) of a missing id)", "demo.pileup",
+     lambda f: f.assign(panel_sample=["0103", "0102", "None", "0101"]),
+     "missing value written as a word", "reads as a missing value"),
+    ("an id written n/a, which pandas reads as missing", "demo.pileup",
+     lambda f: f.assign(panel_sample=["0103", "n/a", None, "0101"]),
+     "missing value written as a word", "reads as a missing value"),
+    ("NA in an int column", "demo.pileup", lambda f: f.assign(n_umi=[12, 0, "NA", 3]),
+     "missing value written as a word", "is type int but holds text"),
+    ("a share above 1", "demo.pileup", lambda f: f.assign(share_alt=[7.5, 0.1, None, 0.5]),
+     "share outside 0 to 1", "outside 0 to 1"),
+    ("a fraction in an int column", "demo.pileup",
+     lambda f: f.assign(n_umi=[1.5, 0, None, 3]), "type", "fractions"),
+    ("an integer outside int64", "demo.pileup",
+     lambda f: f.assign(n_umi=pd.Series([2 ** 64, 0, None, 3], dtype=object)),
+     "integer outside int64", "n_umi is type int but holds an integer outside int64"),
+    ("a word in a bool column", "demo.pileup",
+     lambda f: f.assign(is_multirecord_pos=["yes"] * 4), "type", "is type bool but holds"),
+    ("an empty key part", "demo.pileup",
+     lambda f: f.assign(capture_id=["cap1", "", "cap1", "cap1"]),
+     "empty key part", "empty key part capture_id"),
+    ("two columns of one key position filled", "demo.pileup",
+     lambda f: f.assign(vartrix_row=[10, 1, None, 2]),
+     "two columns of one key position filled", "more than one of cellsnp_row|vartrix_row"),
+    ("a key written twice", "demo.pileup",
+     lambda f: f.assign(cellsnp_row=[None, 2, 2, None]).iloc[[2, 1, 0, 3]],
+     "key written twice", "key(s) written twice"),
+    ("a tab in an id", "demo.pileup",
+     lambda f: f.assign(panel_sample=["0103", "01\t02", None, "0101"]),
+     "row shape", "holds a tab, a line break or a NUL character"),
+    ("a NUL character in an id", "demo.pileup",
+     lambda f: f.assign(panel_sample=["0103", "01\x0002", None, "0101"]),
+     "NUL character", "panel_sample holds a tab, a line break or a NUL character"),
+    ("a column not in the dictionary", "demo.pileup", lambda f: f.assign(extra="x"),
+     "not in the dictionary", "columns not in the dictionary ['extra']"),
+    ("a column written twice", "demo.pileup", lambda f: pd.concat([f, f[["n_umi"]]], axis=1),
+     "a column name appears twice", "column(s) ['n_umi'] appear more than once"),
+    ("a symmetric pair written in reverse", "pairs.pileup",
+     lambda f: f.assign(panel_sample_1=["0101", "0102"], panel_sample_2=["0103", "0101"]),
+     "pair not sorted", "pair panel_sample_1, panel_sample_2 not sorted"),
+]
+
+
+def test_qc_io_refuses_what_the_check_refuses(w):
+    d = _demo_dictionary(w)
+    out = w.path("qc")
+    frames = {"demo.pileup": _demo_frame, "pairs.pileup": _pairs_frame}
+    for what, table, change, problem, message in WRITER_AND_CHECK_REFUSE:
+        frame = change(frames[table]())
+        code, report = _check(w, {table + ".tsv": _naive_text(frame)})
+        assert code == 1 and problem in report, f"{what}: check should report {problem!r}\n{report}"
+        try:
+            qc_io.write_table(frame, out / (table + ".tsv.gz"), dictionary=d)
+        except ValueError as e:
+            assert message in str(e), f"{what}: {e}"
+        else:
+            raise AssertionError("the writer took " + what)
+        assert not out.exists() or not list(out.iterdir()), list(out.iterdir())  # nothing left
+
+
+def test_qc_io_refuses_values_of_the_wrong_kind(w):
+    # Refusals that follow a column's declared type, whatever dtype holds the
+    # values: object (pandas 2's text) or pandas' string dtype (pandas 3's).
+    d = _demo_dictionary(w)
+    out = w.path("qc")
+    for dtype in (object, "string"):
+        bad = {
+            "an id held as a number": (
+                lambda f: f.assign(panel_sample=[103, 102, None, 101]),
+                "panel_sample is text (id or category) but holds a value that is not text"),
+            "text in an int column": (
+                lambda f: f.assign(n_umi=pd.Series(["12", "0", None, "3"], dtype=dtype)),
+                "n_umi is type int but holds text"),
+            "text in a float column": (
+                lambda f: f.assign(share_alt=pd.Series(["0.5", "0", None, "0.5"], dtype=dtype)),
+                "share_alt is type float but holds text"),
+            "booleans in an int column": (
+                lambda f: f.assign(n_umi=[True, False, None, True]),
+                "n_umi is type int but holds booleans"),
+        }
+        for what, (change, message) in bad.items():
+            try:
+                qc_io.write_table(change(_demo_frame()), out / "demo.pileup.tsv.gz", dictionary=d)
+            except ValueError as e:
+                assert message in str(e), f"{what} ({dtype}): {e}"
+            else:
+                raise AssertionError(f"the writer took {what} ({dtype})")
+    try:
+        qc_io.write_table(_demo_frame(), out / "unknown.pileup.tsv", dictionary=d)
+    except KeyError as e:
+        assert "has no rows in the column dictionary" in str(e), e
+    else:
+        raise AssertionError("the writer took a table the dictionary does not list")
+    bad_dictionary = _demo_dictionary(w, DEMO_DICTIONARY.replace(
+        "demo.pileup\tn_umi\t\tint", "demo.pileup\tn_umi\t\tfloat"))
+    try:
+        qc_io.write_table(_demo_frame(), out / "demo.pileup.tsv", dictionary=bad_dictionary)
+    except ValueError as e:
+        assert "n_umi is float; an n_ column is int" in str(e), e
+    else:
+        raise AssertionError("the writer took a dictionary that breaks its rules")
+    try:  # a failure while writing leaves neither the table nor a temporary file
+        with qc_io._atomic_binary(out / "demo.pileup.tsv") as fh:
+            fh.write(b"half a table")
+            raise RuntimeError("stopped")
+    except RuntimeError:
+        pass
+    assert not out.exists() or list(out.iterdir()) == [], list(out.iterdir())
+
+
+def _refused(frame, path, dictionary, message):
+    try:
+        qc_io.write_table(frame, path, dictionary=dictionary)
+    except ValueError as e:
+        assert message in str(e), e
+    else:
+        raise AssertionError("the writer took it: " + message)
+
+
+def test_qc_io_writer_edges(w):
+    d = _demo_dictionary(w)
+    out = w.path("qc") / "demo.pileup.tsv"
+    # A table is named by its file, as the check names it.
+    try:
+        qc_io.write_table(_demo_frame(), out, table="pairs.pileup", dictionary=d)
+    except ValueError as e:
+        assert "is table demo.pileup by its name" in str(e), e
+    else:
+        raise AssertionError("the writer took a table name that is not the file's")
+    # A share is judged as it will be written: a rounding residue outside 0 to 1
+    # is written as 0 or 1, and a value that six significant figures write as 1
+    # is 1; any other value outside the range is refused.
+    frame = _demo_frame().assign(share_alt=[1 + 2e-16, -2.7e-17, None, 1.0000001])
+    qc_io.write_table(frame, out, dictionary=d)
+    shares = [ln.split("\t")[6] for ln in out.read_text().splitlines()[1:]]
+    assert shares == ["", "0", "1", "1"], shares   # rows in key order
+    assert_qc_tables_pass(out, dictionary=d)
+    _refused(_demo_frame().assign(share_alt=[-1e-9, 0.5, None, 0.5]), out, d,
+             "share_alt is a share but holds a value outside 0 to 1")
+    # Integers: outside int64 as unsigned or as Python ints, and floats that are
+    # not whole or that are 2^53 or more (no longer every integer).
+    for what, values, message in [
+            ("uint64 above int64", pd.Series([2 ** 64 - 1, 0, 1, 3], dtype="uint64"),
+             "holds an integer outside int64"),
+            ("a Python int below int64", pd.Series([-2 ** 63 - 1, 0, None, 3], dtype=object),
+             "holds an integer outside int64"),
+            ("1e20 as a float", [1e20, 0, None, 3], "holds a float of 2^53 or more"),
+            ("2^53 + 1 held as a float", [float(2 ** 53 + 1), 0, None, 3],
+             "holds a float of 2^53 or more"),
+            ("infinity", [float("inf"), 0, None, 3], "holds fractions or infinities")]:
+        _refused(_demo_frame().assign(n_umi=values), out, d, "n_umi is type int but " + message)
+    qc_io.write_table(_demo_frame().assign(n_umi=[2 ** 53 - 1, 0, None, -2 ** 52]), out,
+                      dictionary=d)
+    assert_qc_tables_pass(out, dictionary=d)
+    assert sorted(p.name for p in w.path("qc").iterdir()) == ["demo.pileup.tsv"]
+
+
+def test_qc_io_imports_beside_a_script(w):
+    # Snakemake 7.32 runs a copy of a script from .snakemake/scripts/ and adds
+    # the script's own folder to sys.path, so `import qc_io` finds the module
+    # beside it, and qc_io finds the dictionary from its own location.
+    wf = w.path("workflow")
+    (wf / "scripts").mkdir(parents=True)
+    (wf / "schemas").mkdir()
+    for f in ["qc_io.py", "qc_schema.py"]:
+        shutil.copy2(SCRIPTS / f, wf / "scripts")
+    shutil.copy2(REPO / "workflow/schemas/qc_columns.tsv", wf / "schemas")
+    (wf / "scripts/probe.py").write_text(
+        "import qc_io\n"
+        "tables, problems = qc_io.qc_schema.read_dictionary()\n"
+        "with open(snakemake.output[0], 'w') as fh:\n"
+        "    fh.write(qc_io.__file__ + '\\n' + str(qc_io.DICTIONARY) + '\\n')\n"
+        "    fh.write(str(len(tables)) + '\\n')\n")
+    (wf / "Snakefile").write_text(
+        'rule probe:\n    output:\n        "probe.txt",\n    script:\n'
+        '        "scripts/probe.py"\n')
+    res = subprocess.run(["snakemake", "--snakefile", str(wf / "Snakefile"),
+                          "--directory", str(w.root), "--cores", "1", "probe.txt"],
+                         text=True, capture_output=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    module, dictionary, n_tables = w.path("probe.txt").read_text().splitlines()
+    assert Path(module).resolve() == (wf / "scripts/qc_io.py").resolve(), module
+    assert Path(dictionary) == (wf / "schemas/qc_columns.tsv").resolve(), dictionary
+    assert n_tables == "0"
+
+
+def _check(w, files, dictionary=None):
+    """(exit code, report) of check_qc_tables.py over a folder of `files`."""
+    d = w.path("tables")
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir()
+    for name, text in files.items():
+        (d / name).write_bytes(text.encode())
+    res = subprocess.run([sys.executable, str(HERE / "check_qc_tables.py"),
+                          "--dictionary", str(dictionary or _demo_dictionary(w)), str(d)],
+                         text=True, capture_output=True)
+    return res.returncode, res.stdout + res.stderr
+
+
+def test_check_qc_tables_passes_good_tables(w):
+    code, out = _check(w, {"demo.pileup.tsv": DEMO_TABLE, "pairs.pileup.tsv": DEMO_PAIRS})
+    assert code == 0 and "checked 2 table(s), 2 passed: PASS" in out, out
+    # A dictionary that lists tables, and none of them found: a check of nothing.
+    code, out = _check(w, {})
+    assert code == 1 and "lists 2 table(s) and none was found" in out, out
+    # The shipped dictionary is well formed; while it lists no table, an empty
+    # folder passes.
+    tables, problems = qc_schema.read_dictionary()
+    assert problems == [], problems
+    if not tables:
+        code, out = _check(w, {}, dictionary=qc_schema.DICTIONARY)
+        assert code == 0 and "checked 0 table(s), 0 passed: PASS" in out, out
+
+
+def _lines_of(text):
+    return text.splitlines(True)
+
+
+def test_check_qc_tables_negative_controls(w):
+    head, *rows = _lines_of(DEMO_TABLE)
+    swap_cols = "".join("\t".join([f[0], f[4], f[1], f[2], f[3]] + f[5:])
+                        for f in (ln.split("\t") for ln in [head] + rows))
+    controls = [  # (what, file name, text, the problem the check must report)
+        ("a repeated key row", "demo.pileup.tsv", head + rows[0] + rows[0] + "".join(rows[1:]),
+         "key written twice"),
+        ("two runs of one capture stacked", "demo.pileup.tsv", DEMO_TABLE + "".join(rows),
+         "row order"),
+        ("rows out of order", "demo.pileup.tsv", head + rows[2] + rows[0] + rows[1] + rows[3],
+         "row order"),
+        ("an int key in text order (10 before 2)", "demo.pileup.tsv",
+         head + rows[1] + rows[0] + rows[2] + rows[3], "row order"),
+        ("nan in a float column", "demo.pileup.tsv",
+         head + rows[0] + rows[1].replace("0.333333", "nan") + "".join(rows[2:]),
+         "missing value written as a word"),
+        ("a key column after a value column", "demo.pileup.tsv", swap_cols,
+         "key columns first"),
+        ("a dictionary column missing", "pairs.pileup.tsv",
+         "".join(ln.rsplit("\t", 1)[0] + "\n" for ln in _lines_of(DEMO_PAIRS)),
+         "in the dictionary but not in the table"),
+        ("an int written as 3.0", "demo.pileup.tsv",
+         head + rows[0] + rows[1] + rows[2].replace("\t3\t", "\t3.0\t") + rows[3], "type"),
+        ("a bool written as True", "demo.pileup.tsv",
+         head + rows[0] + rows[1].replace("false", "False") + "".join(rows[2:]), "type"),
+        ("a short row", "demo.pileup.tsv", head + rows[0].rsplit("\t", 1)[0] + "\n"
+         + "".join(rows[1:]), "row shape"),
+        ("CRLF line ends", "demo.pileup.tsv", DEMO_TABLE.replace("\n", "\r\n"), "line ends"),
+        ("a table the dictionary does not list", "other.pileup.tsv", DEMO_TABLE,
+         "has no rows in the dictionary"),
+    ]
+    for what, name, text, problem in controls:
+        code, out = _check(w, {name: text})
+        assert code == 1 and problem in out, f"{what}: expected '{problem}'\n{out}"
+    # A column that keeps a tool's own word (ends in _raw) may hold NA: DEMO_TABLE
+    # has two, and passes.
+    assert _check(w, {"demo.pileup.tsv": DEMO_TABLE})[0] == 0
+
+
+def test_check_qc_tables_holds_the_dictionary_to_its_rules(w):
+    rows = DEMO_DICTIONARY.splitlines(True)
+
+    def row(table, column, key, kind, values=""):
+        return "\t".join([table, column, key, kind, "x", "", "", "", "test", "A column.",
+                          values]) + "\n"
+
+    controls = [  # (what, dictionary text, the problem the check must report)
+        ("an unknown type", DEMO_DICTIONARY.replace("\tbool\t", "\tboolean\t"), "type 'boolean'"),
+        ("a gap in the key positions", DEMO_DICTIONARY.replace(
+            "pairs.pileup\tpanel_sample_2\t3", "pairs.pileup\tpanel_sample_2\t4"),
+         "key positions [1, 2, 4]"),
+        ("capture_id not first", DEMO_DICTIONARY.replace(
+            "pairs.pileup\tcapture_id\t1", "pairs.pileup\tcapture_id\t"), "capture_id must be"),
+        ("a column listed twice", DEMO_DICTIONARY + rows[-1], "listed twice"),
+        ("a renamed header column", DEMO_DICTIONARY.replace("blind_to", "blind"),
+         "header must be"),
+        ("a record index declared id (row 10 would sort before row 2)",
+         DEMO_DICTIONARY + row("idx.pileup", "capture_id", "1", "id")
+         + row("idx.pileup", "panel_record_idx", "2", "id"),
+         "panel_record_idx is id; this key part is int"),
+        ("a position declared category", DEMO_DICTIONARY + row("pos.pileup", "capture_id", "1", "id")
+         + row("pos.pileup", "pos", "2", "category"), "pos is category; this key part is int"),
+        ("an n_ column declared float", DEMO_DICTIONARY.replace(
+            "demo.pileup\tn_umi\t\tint", "demo.pileup\tn_umi\t\tfloat"),
+         "n_umi is float; an n_ column is int"),
+        ("a share_ column declared int", DEMO_DICTIONARY.replace(
+            "demo.pileup\tshare_alt\t\tfloat", "demo.pileup\tshare_alt\t\tint"),
+         "share_alt is int; a share_ column is float"),
+        ("a float key part", DEMO_DICTIONARY + row("f.pileup", "capture_id", "1", "id")
+         + row("f.pileup", "depth", "2", "float"), "depth is a float key part"),
+        ("a category that lists no values", DEMO_DICTIONARY.replace(
+            "\tcellsnp|popscle|souporcell\n", "\t\n"),
+         "pileup_engine is category and lists no values; a column with an open vocabulary is id"),
+        ("a _raw column declared category", DEMO_DICTIONARY + row("raw.pileup", "capture_id", "1", "id")
+         + row("raw.pileup", "status_raw", "", "category", "NA|ok"),
+         "status_raw is category; a _raw column keeps a tool's own words and is id"),
+        ("a key position shared by columns that are not file rows",
+         DEMO_DICTIONARY.replace("pairs.pileup\tpanel_sample_2\t3", "pairs.pileup\tpanel_sample_2\t2")
+         .replace("pairs.pileup\tn_sites\t\t", "pairs.pileup\tn_sites\t3\t"),
+         "only file rows (*_row, popscle_snp_id) share a position"),
+    ]
+    for what, text, problem in controls:
+        d = w.path("bad_dictionary.tsv")
+        d.write_text(text)
+        code, out = _check(w, {"demo.pileup.tsv": DEMO_TABLE}, dictionary=d)
+        assert code == 1 and problem in out, f"{what}: expected '{problem}'\n{out}"
 
 
 # --------------------------------------------------------------------------- #

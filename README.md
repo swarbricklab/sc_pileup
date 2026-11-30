@@ -55,6 +55,11 @@ capture with too few empties or too little soup coverage shows up early. It
 only *reads* the pileup outputs, so it changes nothing downstream. See
 [`workflow/rules/qc.smk`](workflow/rules/qc.smk).
 
+Per-capture QC tables are tab-separated, with every column declared in
+[`workflow/schemas/qc_columns.tsv`](workflow/schemas/qc_columns.tsv).
+[`docs/qc_tables.md`](docs/qc_tables.md) gives their layout and format, the
+shared code that writes them and the checks that guard them.
+
 ### Somatic site panels (`panel_kind: somatic`)
 
 Pointing the engines at a somatic (Track A) site VCF instead of a germline demux
@@ -252,7 +257,10 @@ public fixture:
   [`.tests/integration/compare_golden.py`](.tests/integration/compare_golden.py) compares *content*
   (decompressing `.gz`, ignoring VCF headers) so gzip mtimes don't cause false
   diffs. CI (`.github/workflows/pr-validation.yml`) runs exactly this on the NCI
-  qxub-runner for every PR.
+  qxub-runner for every PR. `--check` then runs
+  [`.tests/unit/check_qc_tables.py`](.tests/unit/check_qc_tables.py) over the
+  QC folder of the fixture config, `<outs.root>/qc`, which fails when the column
+  dictionary lists tables and none is there.
 
 Separately, fast **unit tests** cover individual rules on tiny synthetic fixtures
 built from the text files in `.tests/unit/data/`. They run Snakemake with the
