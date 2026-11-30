@@ -595,9 +595,9 @@ def _engine_outputs_workdir(w, engine, vartrix=VARTRIX_3X2):
     w.write_config({"engines": [engine], "qc": True})
 
 
-def _single_engine_metrics(w, engine):
+def _single_engine_metrics(w, engine, **kw):
     """The lines of the capture's and the cohort's metrics CSV."""
-    _engine_outputs_workdir(w, engine)
+    _engine_outputs_workdir(w, engine, **kw)
     w.snakemake([w.out / "qc/cohort_metrics.csv"])
     return [(w.out / f).read_text().splitlines()
             for f in ["qc/short/cap1.metrics.csv", "qc/cohort_metrics.csv"]]
@@ -614,6 +614,19 @@ def test_qc_popscle_only(w):
     # popscle fills n_cells and n_sites only.
     want = [METRICS_HEADER, "cap1,short,popscle,cells,2,3,,,,,,,"]
     for lines in _single_engine_metrics(w, "popscle"):
+        assert lines == want, lines
+
+
+def test_qc_souporcell_covered_union(w):
+    # 4 sites x 4 cells, each entry in both matrices as vartrix writes them:
+    # site 1 has REF only (in cell 1), site 2 ALT only (in cell 2), site 3 both
+    # (in cell 3) and site 4 a REF 0, ALT 0 line (in cell 1); cell 4 has no
+    # entry. Both CSVs must give 3 covered sites and 3 covered cells, so the
+    # ALT-only site 2 and the ALT-only cell 2 count as covered, and site 4 and
+    # cell 4 do not. The mean depth per covered site is 7 UMIs over 3 sites.
+    vartrix = (4, 4, [(1, 1, 2, 0), (2, 2, 0, 3), (3, 3, 1, 1), (4, 1, 0, 0)])
+    want = [METRICS_HEADER, "cap1,short,souporcell,cells,4,4,3,3,7,4,,0.571429,2.333333"]
+    for lines in _single_engine_metrics(w, "souporcell", vartrix=vartrix):
         assert lines == want, lines
 
 
