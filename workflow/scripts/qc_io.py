@@ -1,0 +1,412 @@
+"""Shared writing and reading for sc_pileup's QC tables.
+
+The table rules are in docs/qc_tables.md, and qc_schema.py holds them in code
+for this module and for the table check (.tests/unit/check_qc_tables.py):
+tab-separated text, the key columns first, ids as text, an empty string for a
+missing value, `true`/`false`, an integer key part sorted as a number, and a
+`.tsv.gz` whose bytes do not depend on when it was written. Every table and
+column has a row in the column dictionary, workflow/schemas/qc_columns.tsv.
+
+QC scripts run under Snakemake's `script:` directive in the controller's
+environment (standard library, pandas and numpy). Snakemake 7.32 appends the
+folder of a local script to `sys.path` before it runs the script, so a script
+in workflow/scripts/ imports this module by name:
+
+    import qc_io
+
+Snakemake runs a copy of the script from .snakemake/scripts/, so a script finds
+repository files through this module (`qc_io.DICTIONARY`), not its own
+`__file__`. Outside Snakemake (tests, a shell), put workflow/scripts/ on
+`sys.path` first.
+"""
+
+import contextlib
+import csv
+import gzip
+import io
+import os
+import tempfile
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from pandas.api import types as ptypes
+
+import qc_schema
+from qc_schema import DICTIONARY, FLOAT_FORMAT, table_name
+
+GZIP_LEVEL = 6
+CHUNK_ROWS = 100_000  # rows handed to pandas' writer at a time
+_BOOL_WORDS = pd.Index(["false", "true", ""], dtype=object)
+# A float holds every integer below this exactly, and not every one above it.
+_FLOAT_EXACT_INT = 2 ** 53
+
+
+# --------------------------------------------------------------------------- #
+# The column dictionary
+# --------------------------------------------------------------------------- #
+@lru_cache(maxsize=8)
+def _dictionary(path, mtime_ns, size):
+    return qc_schema.read_dictionary(path)
+
+
+def table_spec(table, dictionary=None):
+    """The qc_schema.TableSpec of `table` from the dictionary at `dictionary`
+    (default DICTIONARY). Raises KeyError for a table it does not list and
+    ValueError when the dictionary breaks its own rules, which the table check
+    would fail on. A dictionary is read again only when its file changes."""
+    path = str(dictionary or DICTIONARY)
+    st = os.stat(path)
+    tables, problems = _dictionary(path, st.st_mtime_ns, st.st_size)
+    if problems:
+        raise ValueError("the column dictionary breaks its rules: " + "; ".join(problems))
+    if table not in tables:
+        raise KeyError("table '" + table + "' has no rows in the column dictionary; "
+                       "add them to workflow/schemas/qc_columns.tsv")
+    return tables[table]
+
+
+# --------------------------------------------------------------------------- #
+# Writing a table
+# --------------------------------------------------------------------------- #
+def _refuse(spec, col, what, s, bad):
+    """ValueError naming the column, the fault, how many rows and the first."""
+    bad = np.asarray(bad, dtype=bool)
+    first = s.iloc[int(np.flatnonzero(bad)[0])]
+    raise ValueError(f"table {spec.name}: column {col} {what} on {int(bad.sum())} "
+                     f"row(s), first {first!r}")
+
+
+def _not_numbers(s, miss):
+    """Rows holding a value that is not a number (a bool counts as not one)."""
+    return ~np.asarray(miss, dtype=bool) & np.fromiter(
+        (not isinstance(v, (int, float, np.number)) or isinstance(v, (bool, np.bool_))
+         for v in s.to_numpy(dtype=object)), dtype=bool, count=len(s))
+
+
+def _what(s, bad):
+    """What the first bad value is: text, booleans, or its type's name."""
+    v = s.iloc[int(np.flatnonzero(bad)[0])]
+    return "text" if isinstance(v, str) else (
+        "booleans" if isinstance(v, (bool, np.bool_)) else type(v).__name__)
+
+
+def _kind_of(vals):
+    """pandas' inferred kind of the non-missing values ('integer', 'string',
+    'boolean', 'floating', 'empty', ...), whatever the dtype that holds them
+    (object under pandas 2, str under pandas 3, a categorical, an array)."""
+    if isinstance(vals.dtype, pd.CategoricalDtype):
+        vals = vals.astype(object)
+    return ptypes.infer_dtype(vals, skipna=True)
+
+
+def _int_column(spec, col, s):
+    """An integer column (kept as it is when it already is one), else Int64
+    with NA for a missing value. Refuses a value outside int64, which a reader
+    cannot hold as Int64, and a float that is not a whole number or is 2^53 or
+    more, which may not be the integer it stood for."""
+    miss = s.isna()
+    lo, hi = qc_schema.INT64_RANGE
+    outside = "is type int but holds an integer outside int64"
+    if ptypes.is_bool_dtype(s.dtype):
+        _refuse(spec, col, "is type int but holds booleans", s, ~miss)
+    if ptypes.is_integer_dtype(s.dtype):
+        if ptypes.is_unsigned_integer_dtype(s.dtype):
+            bad = (s.astype("UInt64") > hi).fillna(False).to_numpy(dtype=bool)
+            if bad.any():
+                _refuse(spec, col, outside, s, bad)
+        return s
+    if not ptypes.is_float_dtype(s.dtype):
+        kind = _kind_of(s[~miss])
+        if kind == "empty":
+            return pd.Series(pd.NA, index=s.index, dtype="Int64")
+        if kind not in ("integer", "floating", "mixed-integer-float"):
+            bad = _not_numbers(s, miss)
+            _refuse(spec, col, "is type int but holds " + _what(s, bad), s, bad)
+        if kind == "integer":
+            num = pd.to_numeric(s[~miss])  # uint64 or float64 where a value is beyond int64
+            if num.dtype != np.int64:
+                bad = np.zeros(len(s), dtype=bool)
+                bad[np.flatnonzero(~miss.to_numpy())] = [not lo <= int(v) <= hi
+                                                         for v in s[~miss]]
+                if bad.any():
+                    _refuse(spec, col, outside, s, bad)
+            out = pd.Series(pd.NA, index=s.index, dtype="Int64")
+            out[~miss] = num.astype("int64")
+            return out
+        s = pd.to_numeric(s.where(~miss)).astype("float64")
+    vals = s.to_numpy(dtype="float64", na_value=np.nan)
+    with np.errstate(invalid="ignore"):  # the remainder of an infinity is NaN
+        bad = ~np.isnan(vals) & (np.mod(vals, 1) != 0)
+    if bad.any():
+        _refuse(spec, col, "is type int but holds fractions or infinities", s, bad)
+    bad = ~np.isnan(vals) & (np.abs(vals) >= _FLOAT_EXACT_INT)
+    if bad.any():
+        _refuse(spec, col, "is type int but holds a float of 2^53 or more, which may not be "
+                "the integer it stood for (hold such a count as an integer)", s, bad)
+    return s.astype("Int64")
+
+
+def _float_column(spec, col, s):
+    """float64, NaN for a missing value, -0.0 as 0.0."""
+    miss = s.isna()
+    if ptypes.is_bool_dtype(s.dtype):
+        _refuse(spec, col, "is type float but holds booleans", s, ~miss)
+    if not ptypes.is_numeric_dtype(s.dtype) or isinstance(s.dtype, pd.CategoricalDtype):
+        kind = _kind_of(s[~miss])
+        if kind not in ("integer", "floating", "mixed-integer-float", "empty"):
+            bad = _not_numbers(s, miss)
+            _refuse(spec, col, "is type float but holds " + _what(s, bad), s, bad)
+        s = pd.to_numeric(s.where(~miss))
+    out = pd.Series(s.to_numpy(dtype="float64", na_value=np.nan) + 0.0, index=s.index)
+    return _share_as_written(spec, col, out) if spec.is_share(col) else out
+
+
+def _share_as_written(spec, col, out):
+    """A share column judged by the values it will be written as. A value
+    outside 0 to 1 by up to qc_schema.SHARE_RESIDUE, a rounding residue, is
+    written as the end of the range; a value that six significant figures write
+    inside the range (1.0000001 is written 1) passes. Refuses any other value
+    outside the range."""
+    lo, hi = qc_schema.SHARE_RANGE
+    vals = out.to_numpy()
+    outside = ~np.isnan(vals) & ((vals < lo) | (vals > hi))
+    if not outside.any():
+        return out
+    ends = np.clip(vals, lo, hi)
+    residue = outside & (np.abs(vals - ends) <= qc_schema.SHARE_RESIDUE)
+    judge = np.flatnonzero(outside & ~residue)
+    written = np.array([float(FLOAT_FORMAT % v) for v in vals[judge]])
+    bad = np.zeros(len(vals), dtype=bool)
+    bad[judge] = (written < lo) | (written > hi)
+    if bad.any():
+        _refuse(spec, col, "is a share but holds a value outside 0 to 1", out, bad)
+    return pd.Series(np.where(residue, ends, vals), index=out.index)
+
+
+def _bool_column(spec, col, s):
+    """The words true, false and "", as a categorical of one byte per row."""
+    miss = s.isna().to_numpy()
+    if not ptypes.is_bool_dtype(s.dtype) and not miss.all():
+        if _kind_of(s[~miss]) != "boolean":
+            bad = ~miss & np.array([not isinstance(v, (bool, np.bool_))
+                                    for v in s.to_numpy(dtype=object)], dtype=bool)
+            _refuse(spec, col, "is type bool but holds something else", s, bad)
+    codes = np.where(miss, 2, s.to_numpy(dtype=bool, na_value=False)).astype(np.int8)
+    return pd.Series(pd.Categorical.from_codes(codes, categories=_BOOL_WORDS), index=s.index)
+
+
+def _text_column(spec, col, s):
+    """Text, "" for a missing value. Refuses a number (an id read as a number
+    loses its leading zeros), a tab, a line break or a NUL character (pandas 2
+    reads text only up to a NUL), a missing-value word outside a `_raw` column
+    and a category word the dictionary does not list."""
+    miss = s.isna()
+    if not miss.all() and _kind_of(s[~miss]) != "string":
+        bad = ~miss.to_numpy() & np.array([not isinstance(v, str) for v in s.to_numpy(
+            dtype=object)], dtype=bool)
+        _refuse(spec, col, "is text (id or category) but holds a value that is not "
+                "text; read ids as text (qc_io.read_table)", s, bad)
+    out = s if s.dtype == object else s.astype(object)
+    if miss.any():
+        out = out.where(~miss, "")
+    bad = out.str.contains("[\t\n\r\x00]", regex=True).to_numpy(dtype=bool)
+    if bad.any():
+        _refuse(spec, col, "holds a tab, a line break or a NUL character", out, bad)
+    if spec.checks_na_words(col):
+        bad = out.isin(sorted(qc_schema.NA_WORDS))
+        if bad.any():
+            _refuse(spec, col, "holds a word that reads as a missing value (write it "
+                    "empty; only a _raw column keeps a tool's NA)", out, bad)
+    if spec.types[col] == "category":
+        listed = sorted(spec.values[col])
+        bad = (out != "") & ~out.isin(listed)
+        if bad.any():
+            _refuse(spec, col, "holds a category word the dictionary does not list ("
+                    + "|".join(listed) + ")", out, bad)
+    return out
+
+
+_COLUMN = {"int": _int_column, "float": _float_column, "bool": _bool_column,
+           "id": _text_column, "category": _text_column}
+
+
+def _filled(s):
+    return s.notna().to_numpy() if ptypes.is_numeric_dtype(s.dtype) else (s != "").to_numpy()
+
+
+def _key_values(spec, cols):
+    """One array per key position: the filled column's value (an int part as
+    int64, any other as text). Raises when a part is empty or two columns of a
+    shared position are filled."""
+    keys = []
+    for pos in spec.key:
+        filled = np.vstack([_filled(cols[c]) for c in pos]).sum(axis=0)
+        for n, what in [(0, "empty key part"), (2, "more than one of")]:
+            bad = filled == 0 if n == 0 else filled > 1
+            if bad.any():
+                raise ValueError(f"table {spec.name}: {what} " + "|".join(pos) + " on "
+                                 f"{int(bad.sum())} row(s), first row {int(np.argmax(bad))}")
+        value = cols[pos[0]]
+        for c in pos[1:]:
+            value = value.where(_filled(value), cols[c])
+        keys.append(value.to_numpy(dtype="int64") if spec.types[pos[0]] == "int"
+                    else value.to_numpy(dtype=object))
+    return keys
+
+
+def _check_pairs(spec, cols):
+    for c1, c2 in spec.pairs:
+        a, b = cols[c1], cols[c2]
+        both = _filled(a) & _filled(b)
+        if spec.types[c1] == "int":
+            later = both & (a.fillna(0).to_numpy() > b.fillna(0).to_numpy())
+        else:
+            later = both & (a.to_numpy(dtype=object) > b.to_numpy(dtype=object))
+        if later.any():
+            i = int(np.argmax(later))
+            raise ValueError(f"table {spec.name}: pair {c1}, {c2} not sorted on "
+                             f"{int(later.sum())} row(s), first {a.iloc[i]!r} after "
+                             f"{b.iloc[i]!r}; write the smaller as {c1}")
+
+
+def write_table(df, path, table=None, dictionary=None):
+    """Write a QC table by the dictionary and return its number of rows. The
+    table is named by its file (`cells.pileup.tsv.gz` is `cells.pileup`), as
+    the check names it; `table`, when given, must be that name.
+
+    Columns go key-first; rows are sorted by the key (an int part as a number,
+    text in code-point order, which is C locale byte order); booleans are
+    `true`/`false`, a missing value is "", floats have six significant figures
+    and -0.0 is written 0; lines end in `\\n`. A `.gz` path gets gzip with
+    mtime 0 and no file name in its header. The file is written to a temporary
+    name beside the target and renamed, so a reader never sees half a table.
+
+    It refuses (ValueError, naming the column and the first bad value) every
+    table the check would fail: columns that are not the dictionary's or that
+    repeat, a value that does not fit its type, an integer outside int64, an id
+    held as a number, a tab, a line break or a NUL character, a missing-value
+    word outside a `_raw` column, a category word not listed, a share that would
+    be written outside 0 to 1, an empty key part, two filled columns at one key
+    position, a key written twice and a symmetric pair written in reverse. It
+    refuses as well a float of 2^53 or more in an int column, which may not be
+    the integer it stood for. A share outside 0 to 1 by a rounding residue (up
+    to qc_schema.SHARE_RESIDUE) is written as 0 or 1. It does not check what
+    the values mean: a count, a share or a status that is wrong for the data is
+    written as given.
+
+    Memory stays near that of the frame: a column is copied only where its
+    type needs converting, and pandas formats the sorted rows in chunks of
+    CHUNK_ROWS.
+    """
+    path = Path(path)
+    name = table_name(path)
+    if table is not None and table != name:
+        raise ValueError(f"table {table}: the file {path.name} is table {name} by its "
+                         "name, which is the table the check holds it to")
+    spec = table_spec(name, dictionary)
+    repeated = sorted({str(c) for c in df.columns[df.columns.duplicated()]})
+    if repeated:
+        raise ValueError(f"table {spec.name}: column(s) {repeated} appear more than once")
+    have, want = set(df.columns), set(spec.columns)
+    if have != want:
+        raise ValueError(f"table {spec.name}: columns not in the dictionary "
+                         f"{sorted(have - want)}; dictionary columns missing "
+                         f"{sorted(want - have)}")
+    # Each column on a fresh positional index, without copying its values
+    # (reset_index would copy the whole frame).
+    cols = {c: _COLUMN[spec.types[c]](spec, c, pd.Series(df[c].array, copy=False))
+            for c in spec.ordered_columns}
+    _check_pairs(spec, cols)
+    n = len(df)
+    order = np.arange(n)
+    if n:
+        keys = _key_values(spec, cols)
+        order = pd.DataFrame({i: k for i, k in enumerate(keys)}).sort_values(
+            list(range(len(keys))), kind="mergesort").index.to_numpy()
+        same = np.ones(n - 1, dtype=bool)
+        for k in keys:
+            ks = k[order]
+            same &= ks[1:] == ks[:-1]
+        if same.any():
+            raise ValueError(f"table {spec.name}: {int(same.sum())} key(s) written twice")
+    with _atomic_text(path) as fh:
+        fh.write("\t".join(spec.ordered_columns) + "\n")
+        for start in range(0, n, CHUNK_ROWS):
+            rows = order[start:start + CHUNK_ROWS]
+            chunk = pd.DataFrame({c: cols[c].take(rows).array for c in spec.ordered_columns})
+            chunk.to_csv(fh, sep="\t", header=False, index=False, lineterminator="\n",
+                         quoting=csv.QUOTE_NONE, na_rep="", float_format=FLOAT_FORMAT)
+    return n
+
+
+@contextlib.contextmanager
+def _atomic_binary(path):
+    """A binary handle to a temporary file beside `path`, renamed onto `path`
+    when the block ends without an error and removed otherwise."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            yield fh
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def _atomic_text(path):
+    """A UTF-8 text handle (no newline translation), gzip-wrapped for `.gz`."""
+    with _atomic_binary(path) as raw:
+        if str(path).endswith(".gz"):
+            gz = gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0,
+                               compresslevel=GZIP_LEVEL)
+            with gz, io.TextIOWrapper(gz, encoding="utf-8", newline="") as fh:
+                yield fh
+        else:
+            with io.TextIOWrapper(raw, encoding="utf-8", newline="") as fh:
+                yield fh
+
+
+# --------------------------------------------------------------------------- #
+# Reading a table
+# --------------------------------------------------------------------------- #
+def read_table(path, table=None, dictionary=None):
+    """Read a QC table and cast its columns from the dictionary.
+
+    id and category columns stay text (a donor id of digits is never a
+    number), "" for a missing value; their dtype is object under pandas 2 and
+    str under pandas 3. int columns become Int64 and float columns float64,
+    with a missing value as NA. bool columns become pandas' nullable boolean.
+    A column the dictionary does not list stays text.
+
+    It does not check the table: the key, the row order, missing-value words
+    and listed categories are the table check's (check_qc_tables.py). It
+    raises only where a value cannot be cast: a word in an int, float or bool
+    column.
+    """
+    spec = table_spec(table or table_name(path), dictionary)
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False, na_filter=False,
+                     quoting=csv.QUOTE_NONE)
+    for col in df.columns:
+        kind = spec.types.get(col)
+        s = df[col]
+        if kind == "int":
+            df[col] = pd.to_numeric(s.where(s != ""),
+                                    dtype_backend="numpy_nullable").astype("Int64")
+        elif kind == "float":
+            df[col] = pd.to_numeric(s.where(s != "")).astype("float64")
+        elif kind == "bool":
+            bad = ~s.isin(["true", "false", ""])
+            if bad.any():
+                raise ValueError(f"{path}: column {col} holds a value other than true, "
+                                 f"false or empty: {s[bad].iloc[0]!r}")
+            df[col] = s.map({"true": True, "false": False, "": pd.NA}).astype("boolean")
+    return df

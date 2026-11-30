@@ -12,6 +12,7 @@
 # Usage:
 #   ./run_test.sh              # run all three engines into results/test
 #   ./run_test.sh --check      # run, then content-compare results/test to .tests/integration/golden
+#                              # and check the QC tables against the column dictionary
 #   ./run_test.sh -n           # dry run
 #   CORES=8 ./run_test.sh      # more local cores
 set -euo pipefail
@@ -49,5 +50,15 @@ snakemake \
 
 if [[ "$check" == true ]]; then
     echo "=== comparing results/test to the golden (.tests/integration/golden) ==="
-    python3 "$HERE/.tests/integration/compare_golden.py" "$HERE/.tests/integration/golden" "$HERE/results/test"
+    status=0
+    python3 "$HERE/.tests/integration/compare_golden.py" "$HERE/.tests/integration/golden" "$HERE/results/test" || status=$?
+    # The QC tables against the column dictionary (workflow/schemas/qc_columns.tsv),
+    # in the folder the fixture config gives them. The check fails when the
+    # dictionary lists tables and none is there.
+    qc_dir=$(python3 -c 'import os, sys, yaml
+outs = yaml.safe_load(open(sys.argv[2]))["outs"]
+print(os.path.join(sys.argv[1], outs["root"], "qc"))' "$HERE" "$HERE/.tests/integration/config.yaml")
+    echo "=== checking the QC tables under $qc_dir ==="
+    python3 "$HERE/.tests/unit/check_qc_tables.py" "$qc_dir" || status=$?
+    exit "$status"
 fi
