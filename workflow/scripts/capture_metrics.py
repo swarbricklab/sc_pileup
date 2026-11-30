@@ -13,13 +13,17 @@ import pandas as pd
 snakemake = snakemake  # noqa: F821  (injected by Snakemake)
 
 
-def parse_mtx(path):
+def parse_mtx(path, rows_covered=None, cols_covered=None):
     """Stream a MatrixMarket coordinate file. Returns dims + sums over nonzero
     entries. Handles both tab- (cellSNP) and space- (souporcell) separators and
-    integer/real values."""
+    integer/real values. The rows and columns holding a nonzero entry are added
+    to rows_covered and cols_covered: pass one pair of sets to several matrices
+    to count their union. With shared sets, the returned n_rows_covered and
+    n_cols_covered count every matrix passed so far, not this one alone."""
     n_rows = n_cols = 0
     total = 0.0
-    rows_covered, cols_covered = set(), set()
+    rows_covered = set() if rows_covered is None else rows_covered
+    cols_covered = set() if cols_covered is None else cols_covered
     header_seen = False
     with open(path) as fh:
         for line in fh:
@@ -89,18 +93,21 @@ if inp("empties_cellsnp_dp"):
     row["umis_per_barcode_median"] = summ["umi_median"]
     rows.append(row)
 
-# souporcell/vartrix: ref + alt sparse matrices (sites x cells)
+# souporcell/vartrix: ref + alt sparse matrices (sites x cells). A site or a
+# cell is covered when it holds a REF or an ALT UMI, so both matrices add to
+# one pair of sets and the covered counts are their union.
 if inp("souporcell_ref"):
-    ref = parse_mtx(inp("souporcell_ref"))
-    alt = parse_mtx(inp("souporcell_alt")) if inp("souporcell_alt") else {"total": 0.0, "n_rows_covered": 0}
+    sites_cov, cells_cov = set(), set()
+    ref = parse_mtx(inp("souporcell_ref"), sites_cov, cells_cov)
+    alt = parse_mtx(inp("souporcell_alt"), sites_cov, cells_cov) if inp("souporcell_alt") else {"total": 0.0}
     total_dp = ref["total"] + alt["total"]
     total_alt = alt["total"]
-    n_cov = max(ref["n_rows_covered"], alt.get("n_rows_covered", 0))
+    n_cov = len(sites_cov)
     rows.append({
         "capture_id": capture_id, "platform": platform, "engine": "souporcell",
         "barcode_set": "cells",
         "n_cells": ref["n_cols"], "n_sites": ref["n_rows"],
-        "n_sites_covered": n_cov, "n_cells_covered": ref["n_cols_covered"],
+        "n_sites_covered": n_cov, "n_cells_covered": len(cells_cov),
         "total_depth": total_dp, "total_alt": total_alt, "total_other": None,
         "alt_fraction": (total_alt / total_dp) if total_dp else None,
         "mean_depth_per_covered_site": (total_dp / n_cov) if n_cov else None,
