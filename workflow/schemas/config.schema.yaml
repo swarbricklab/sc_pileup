@@ -20,6 +20,14 @@ properties:
     properties:
       root: {type: string, description: Root for all data outputs.}
       logs: {type: string, description: Root for per-rule logs.}
+      qc:
+        type: string
+        minLength: 1
+        description: >-
+          Root for the per-capture QC tables, written to
+          <outs.qc>/<platform>/<capture_id>/. Default <outs.root>/qc. The
+          metrics CSVs (qc/<platform>/<capture_id>.metrics.csv and
+          qc/cohort_metrics.csv) stay under <outs.root>/qc whatever this says.
     required: [root, logs]
     additionalProperties: false
   engines:

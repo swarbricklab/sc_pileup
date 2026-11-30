@@ -5,6 +5,7 @@
 # the pileup data the demux/somatic stages consume. Gated by `qc:` in config
 # (default on). Cohort CSV: one row per capture x engine x barcode_set
 # (`cells`, plus `empties` -- cellsnp only -- when barcode_sets includes it).
+# The per-capture QC tables (docs/qc_tables.md) follow the metrics rules.
 
 
 def _capture_metric_inputs(wildcards):
@@ -68,3 +69,54 @@ rule cohort_metrics:
         logs / "qc/cohort_metrics.log",
     script:
         "../scripts/merge_metrics.py"
+
+
+# --- The panel: the VCF a capture piles at, read alone ------------------------
+# Every per-site QC table joins on panel_record_idx, the 1-based row of the VCF
+# the capture's engines pile at (sites_vcf_input: for a somatic capture under
+# somatic.non_snv: drop, its biallelic-SNV subset). These two rules read that VCF
+# only (no BAM, no matrix) and write the record list with what the VCF says
+# about each record, a row per VCF sample column and the panel's digests
+# (docs/qc_tables.md). The genotypes are read to class each record: no genotype
+# matrix and no per-sample genotype column is written, but a class where every
+# sample shares one genotype states that genotype for each of them.
+#
+# qc_panel_axis runs bcftools in its image and writes three temporary files,
+# read only by qc_panel_records. A later rule reads the kept tables and
+# panel.pileup.json, never these, so it does not run bcftools again.
+rule qc_panel_axis:
+    input:
+        vcf=sites_vcf_input,
+        fasta=qc_ref_fasta,
+        fai=qc_ref_fai,
+        script=str(Path(workflow.basedir) / "scripts/qc_panel_axis.sh"),
+    output:
+        records=temp(qc_path("{platform}", "{capture_id}", "panel_axis.records.txt")),
+        samples=temp(qc_path("{platform}", "{capture_id}", "panel_axis.samples.txt")),
+        summary=temp(qc_path("{platform}", "{capture_id}", "panel_axis.summary.txt")),
+    log:
+        logs / "qc/{platform}/{capture_id}/panel_axis.log",
+    container:
+        config["containers"]["bcftools"]
+    params:
+        fasta=QC_REF_FASTA,
+    shell:
+        """
+        bash {input.script} {input.vcf} {output.records} {output.samples} \
+            {output.summary} {params.fasta} >{log} 2>&1
+        """
+
+
+rule qc_panel_records:
+    input:
+        records=rules.qc_panel_axis.output.records,
+        samples=rules.qc_panel_axis.output.samples,
+        summary=rules.qc_panel_axis.output.summary,
+    output:
+        records=qc_path("{platform}", "{capture_id}", "panel_records.pileup.tsv.gz"),
+        samples=qc_path("{platform}", "{capture_id}", "panel_samples.pileup.tsv"),
+        panel=qc_path("{platform}", "{capture_id}", "panel.pileup.json"),
+    log:
+        logs / "qc/{platform}/{capture_id}/panel_records.log",
+    script:
+        "../scripts/qc_panel_records.py"

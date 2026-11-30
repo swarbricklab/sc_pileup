@@ -57,7 +57,7 @@ if [[ "$check" == true ]]; then
     # dictionary lists tables and none is there.
     qc_dir=$(python3 -c 'import os, sys, yaml
 outs = yaml.safe_load(open(sys.argv[2]))["outs"]
-print(os.path.join(sys.argv[1], outs["root"], "qc"))' "$HERE" "$HERE/.tests/integration/config.yaml")
+print(os.path.join(sys.argv[1], outs.get("qc", os.path.join(outs["root"], "qc"))))' "$HERE" "$HERE/.tests/integration/config.yaml")
     echo "=== checking the QC tables under $qc_dir ==="
     python3 "$HERE/.tests/unit/check_qc_tables.py" "$qc_dir" || status=$?
     exit "$status"

@@ -69,6 +69,50 @@ SAMTOOLS_DEPTH_CONTAINER = config["containers"].get(
     "samtools_depth", "docker://quay.io/biocontainers/samtools:1.22--h96c455f_0"
 )
 
+# Root for the per-capture QC tables, <outs.qc>/<platform>/<capture_id>/. A config
+# without outs.qc gets <outs.root>/qc, beside the metrics CSVs, which stay under
+# <outs.root>/qc whatever the key says (rules/qc.smk), since consumers track them
+# there.
+qc_dir = Path(config["outs"].get("qc", out_dir / "qc"))
+
+
+def qc_path(platform, capture_id, name):
+    """The path of a capture's QC file `name`, <outs.qc>/<platform>/<capture_id>/
+    <name>, as a string. Rules pass the wildcards ("{platform}", "{capture_id}")
+    and pileup_targets() the values, so both build the path one way."""
+    return str(qc_dir / platform / capture_id / name)
+
+
+# The panel files each capture gets under qc: true (rules/qc.smk, qc_panel_records).
+QC_PANEL_OUTPUTS = [
+    "panel_records.pileup.tsv.gz",
+    "panel_samples.pileup.tsv",
+    "panel.pileup.json",
+]
+
+# The FASTA for the panel's REF check (qc_panel_axis): ref.souporcell.genome_fasta,
+# the module's one reference key, when it and its .fai exist. Otherwise the check
+# is recorded as not run, and nothing else changes. Snakemake 7.32 rewrites an
+# f-string at module level too (see the note in pileup_targets), so the path is
+# joined with str.format.
+_qc_fasta = str(
+    ((config.get("ref") or {}).get("souporcell") or {}).get("genome_fasta") or ""
+)
+_qc_fai = "{}.fai".format(_qc_fasta)
+QC_REF_FASTA = (
+    _qc_fasta
+    if _qc_fasta and Path(_qc_fasta).is_file() and Path(_qc_fai).is_file()
+    else ""
+)
+
+
+def qc_ref_fasta(wildcards):
+    return QC_REF_FASTA or []
+
+
+def qc_ref_fai(wildcards):
+    return _qc_fai if QC_REF_FASTA else []
+
 
 def lookup(field):
     """Return captures[field] for the wildcard capture_id."""
@@ -181,6 +225,11 @@ def pileup_targets():
     # Additive QC summary (goal-1: reads the outputs above, changes nothing).
     if config.get("qc", True):
         targets.append(str(out_dir / "qc/cohort_metrics.csv"))
+        # The panel files of each capture (read from its site VCF only).
+        for capture_id, row in captures.iterrows():
+            targets += [
+                qc_path(row["platform"], capture_id, name) for name in QC_PANEL_OUTPUTS
+            ]
     return targets
 
 

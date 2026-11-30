@@ -19,6 +19,14 @@ deps:
 outs:
   root: results
   logs: logs
+  # Root for the per-capture QC tables, <outs.qc>/<platform>/<capture_id>/
+  # (columns in workflow/schemas/qc_columns.tsv). Unset, it is <outs.root>/qc.
+  # Point it elsewhere to keep the QC tables out of a folder that a downstream
+  # stage tracks as a whole, or that is shared more widely than the panel VCF
+  # (the panel tables class records by its genotypes). The metrics CSVs
+  # (qc/<platform>/<capture_id>.metrics.csv, qc/cohort_metrics.csv) stay under
+  # <outs.root>/qc whatever this says.
+  # qc: results/qc
 
 # -- Which pileup engines to run -- #
 # cellsnp    : cellSNP-lite MEX matrices (AD/DP/OTH + base.vcf.gz + samples.tsv).
@@ -53,7 +61,11 @@ barcode_sets: [cells]
 
 # -- QC summary metrics -- #
 # Additive, downstream-neutral: writes per-capture + cohort coverage metrics
-# (CSV) under <outs.root>/qc/. Set false to skip. See workflow/rules/qc.smk.
+# (CSV) under <outs.root>/qc/, and per-capture QC tables under outs.qc, among
+# them the panel's records and samples read from the capture's site VCF
+# (docs/qc_tables.md). The panel tables class each record by its samples'
+# genotypes, so they need the same access as the panel VCF. Set false to skip.
+# See workflow/rules/qc.smk.
 qc: true
 
 # -- What kind of site VCF this is -- #

@@ -24,6 +24,7 @@ import contextlib
 import csv
 import gzip
 import io
+import json
 import os
 import tempfile
 from functools import lru_cache
@@ -373,6 +374,26 @@ def _atomic_text(path):
         else:
             with io.TextIOWrapper(raw, encoding="utf-8", newline="") as fh:
                 yield fh
+
+
+def atomic_write_bytes(path, data):
+    """Write `data` to `path` through a temporary file beside it and a rename,
+    so a reader never sees half a file (a run record, for one)."""
+    with _atomic_binary(path) as fh:
+        fh.write(data)
+
+
+# --------------------------------------------------------------------------- #
+# Writing a JSON record
+# --------------------------------------------------------------------------- #
+def write_json(path, record):
+    """Write `record` (dicts, lists, text, numbers, booleans and None) as JSON
+    whose bytes depend on its content only: keys sorted at every level, two
+    spaces of indent, `\\n` line ends and a final `\\n`, ASCII with any other
+    character escaped, and no time stamp. Refuses NaN and infinity (ValueError),
+    which JSON cannot hold. Written with atomic_write_bytes."""
+    text = json.dumps(record, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False)
+    atomic_write_bytes(path, (text + "\n").encode("ascii"))
 
 
 # --------------------------------------------------------------------------- #
