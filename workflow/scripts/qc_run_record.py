@@ -56,6 +56,8 @@ COMMIT_KEYS = ("git_commit", "git_dirty", "consumer_commit")
 PATH_KEYS = ("inputs", "common_sites")
 # Options of popscle's own log that name a per-chromosome temporary file.
 POPSCLE_CHUNK_OPTIONS = ("sam", "vcf", "out")
+# The row map's table (rules qc_row_map, qc_row_map_empties), in each set's folder.
+ROW_MAP = "rows.pileup.tsv.gz"
 
 
 # --------------------------------------------------------------------------- #
@@ -91,18 +93,6 @@ def module_commit(module_dir):
 # --------------------------------------------------------------------------- #
 # Files
 # --------------------------------------------------------------------------- #
-def leading_lines(path, prefix):
-    """The number of lines at the top of a file (`.gz` aware) that start with
-    `prefix`: a VCF's header, a popscle file's header line."""
-    n = 0
-    with qc_io._open_text(path) as fh:
-        for line in fh:
-            if not line.startswith(prefix):
-                break
-            n += 1
-    return n
-
-
 def file_entry(path):
     """The digest of a file's content (decompressed for `.gz`) and its line
     count, from one read."""
@@ -338,7 +328,7 @@ def engine_block(engine, spec, listed, panel):
     files = {os.path.basename(p): file_entry(p) for p in spec["files"]}
     rows_path = spec["rows"]
     rows_file = os.path.basename(rows_path)
-    head = leading_lines(rows_path, "#")
+    head = qc_io.count_leading_lines(rows_path, "#")
     n_rows = files[rows_file]["n_lines"] - head
     bc_path = spec["barcodes"]
     bc_file = os.path.basename(bc_path)
@@ -377,6 +367,37 @@ def engine_block(engine, spec, listed, panel):
     else:
         block["producer"] = popscle_producer(logs)
     return block
+
+
+def contig_order_matches(chroms, panel_order):
+    """True when the contigs of `chroms` (one per row, in file order) each
+    form one block and come in the order the panel first names them."""
+    order = list(pd.unique(np.asarray(chroms, dtype=object)))
+    n_blocks = int((chroms[1:] != chroms[:-1]).sum()) + 1 if len(chroms) else 0
+    rank = {c: i for i, c in enumerate(panel_order)}
+    ranks = [rank.get(c, -1) for c in order]
+    return bool(n_blocks == len(order) and -1 not in ranks
+                and all(a < b for a, b in zip(ranks, ranks[1:])))
+
+
+def row_map_summary(path, panel_order):
+    """{engine: rows of the row map (rows.pileup.tsv.gz) by mapping status}.
+    n_rows_resolved_unique counts the rows a sum by panel record may take, one
+    per panel record, since the walk resolves a record as unique once.
+    contig_order_matches_panel says whether the engine's file lists its
+    contigs in the panel's order; the walk itself goes contig by contig."""
+    words = sorted(qc_io.table_spec("rows.pileup").values["mapping_status"])
+    t = pd.read_csv(path, sep="\t", usecols=["pileup_engine", "chrom", "mapping_status"],
+                    dtype=str, keep_default_na=False, na_filter=False)
+    out = {}
+    for engine, g in t.groupby("pileup_engine"):
+        counts = g["mapping_status"].value_counts()
+        by = {w: int(counts.get(w, 0)) for w in words}
+        out[engine] = {"n_rows": len(g), "n_rows_by_status": by,
+                       "n_rows_resolved_unique": by["unique"],
+                       "contig_order_matches_panel": contig_order_matches(
+                           g["chrom"].to_numpy(dtype=object), panel_order)}
+    return out
 
 
 def table_entry(path, domain):
@@ -429,7 +450,10 @@ def main(capture_id, platform, spec, inputs, output, module_dir, consumer_commit
                          spec["bam_object_id"]),
         "barcode_sets": {},
     }
+    tables = {rel: path for rel, _, path in spec["tables"]}
     for set_name, s in spec["barcode_sets"].items():
+        row_map = tables.get(ROW_MAP if set_name == "cells" else set_name + "/" + ROW_MAP)
+        row_maps = row_map_summary(row_map, panel["record_contig_order"]) if row_map else {}
         listed = qc_io.read_barcode_list(s["barcode_list"])
         sha, _ = qc_io.sha256_and_lines(s["barcode_list"])
         block = {"barcode_list": dict(source=s["source"], **barcode_block(listed, sha)),
@@ -437,6 +461,15 @@ def main(capture_id, platform, spec, inputs, output, module_dir, consumer_commit
         block["barcode_list"]["n_repeated"] = len(listed) - len(set(listed))
         for engine, e in s["engines"].items():
             block["engines"][engine] = engine_block(engine, e, listed, panel)
+            if row_map:
+                summary = row_maps.get(engine) or {
+                    "n_rows": 0, "n_rows_resolved_unique": 0,
+                    "contig_order_matches_panel": True,
+                    "n_rows_by_status": {w: 0 for w in sorted(qc_io.table_spec(
+                        "rows.pileup").values["mapping_status"])}}
+                summary["n_rows_equal_row_axis"] = (
+                    summary["n_rows"] == block["engines"][engine]["row_axis"]["n_rows"])
+                block["engines"][engine]["row_map"] = summary
             print(f"{set_name} {engine}: read {len(e['files'])} files", file=log, flush=True)
         products["barcode_sets"][set_name] = block
     record = {

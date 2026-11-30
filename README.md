@@ -94,6 +94,14 @@ and `unavailable_in_source_run` otherwise. An optional `bam_object_id` column
 of `captures.csv` (an id of the BAM's content, such as its DVC md5) is written
 as given. See [`docs/qc_tables.md`](docs/qc_tables.md), "The run record".
 
+The row map, `rows.pileup.tsv.gz` (and `empties/rows.pileup.tsv.gz`), has one
+row per row of each engine's site file (`cellSNP.base.vcf.gz`, `variants.vcf`,
+`pileup.var.gz`) with the panel record it is, the number it could be and a
+`mapping_status` (`unique`, `repeated_emission`, `one_of_identical_alleles`,
+`not_in_panel`, `out_of_order`). A sum by panel record, or a join of two
+engines, takes `unique` rows only. See
+[`docs/qc_tables.md`](docs/qc_tables.md), "The row map".
+
 ### Somatic site panels (`panel_kind: somatic`)
 
 Pointing the engines at a somatic (Track A) site VCF instead of a germline demux
