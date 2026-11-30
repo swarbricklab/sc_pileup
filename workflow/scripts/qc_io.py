@@ -431,3 +431,83 @@ def read_table(path, table=None, dictionary=None):
                                  f"false or empty: {s[bad].iloc[0]!r}")
             df[col] = s.map({"true": True, "false": False, "": pd.NA}).astype("boolean")
     return df
+
+
+# --------------------------------------------------------------------------- #
+# MatrixMarket coordinate files, streamed
+# --------------------------------------------------------------------------- #
+class MtxHeader:
+    """field: integer, real or pattern; n_rows, n_cols, n_entries from the size
+    line; n_header_lines: lines before the first entry."""
+
+    def __init__(self, field, n_rows, n_cols, n_entries, n_header_lines):
+        self.field = field
+        self.n_rows = n_rows
+        self.n_cols = n_cols
+        self.n_entries = n_entries
+        self.n_header_lines = n_header_lines
+
+
+def _open_text(path):
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt")
+    return open(path)
+
+
+def read_mtx_header(path):
+    """The MtxHeader of a MatrixMarket coordinate file (`.gz` aware). Raises
+    ValueError on a file that is not one or has no size line."""
+    with _open_text(path) as fh:
+        banner = fh.readline()
+        parts = banner.split()
+        if len(parts) < 5 or parts[0] != "%%MatrixMarket" or parts[2] != "coordinate":
+            raise ValueError(str(path) + ": not a MatrixMarket coordinate file")
+        n = 1
+        for line in fh:
+            n += 1
+            if line.startswith("%") or not line.strip():
+                continue
+            size = line.split()
+            return MtxHeader(parts[3], int(size[0]), int(size[1]), int(size[2]), n)
+    raise ValueError(str(path) + ": no size line")
+
+
+def iter_mtx(path, chunk_size=1_000_000, values="int"):
+    """Yield (row, col, value) numpy arrays of up to `chunk_size` entries, in
+    file order, with 1-based rows and columns as written. A 30-million-entry
+    matrix is read in pieces, never whole. values="int" gives int64 values and
+    raises ValueError on a fraction; values="float" gives float64 as written.
+
+    It does not validate the matrix: an entry count that differs from the size
+    line, a row or a column outside the stated dimensions and a repeated entry
+    pass as they are, and a `pattern` matrix (no value column) gives missing
+    values, which values="int" refuses as not integers. A caller that relies on
+    the entries checks them against the size line and against the files that
+    name the matrix's rows and columns.
+    """
+    header = read_mtx_header(path)
+    try:
+        reader = pd.read_csv(
+            path,
+            sep=r"\s+",
+            header=None,
+            names=["row", "col", "value"],
+            skiprows=header.n_header_lines,
+            dtype={"row": "int64", "col": "int64", "value": "float64"},
+            chunksize=chunk_size,
+            engine="c",
+        )
+    except pd.errors.EmptyDataError:
+        return
+    with reader:
+        for chunk in reader:
+            if not len(chunk):
+                continue
+            row = chunk["row"].to_numpy()
+            col = chunk["col"].to_numpy()
+            val = chunk["value"].to_numpy()
+            if values == "int":
+                if not np.all(np.mod(val, 1) == 0):
+                    raise ValueError(str(path) + ": a value is not an integer")
+                val = val.astype("int64")
+            yield row, col, val

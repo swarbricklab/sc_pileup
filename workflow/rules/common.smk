@@ -76,11 +76,16 @@ SAMTOOLS_DEPTH_CONTAINER = config["containers"].get(
 qc_dir = Path(config["outs"].get("qc", out_dir / "qc"))
 
 
-def qc_path(platform, capture_id, name):
+def qc_path(platform, capture_id, name, barcode_set="cells"):
     """The path of a capture's QC file `name`, <outs.qc>/<platform>/<capture_id>/
-    <name>, as a string. Rules pass the wildcards ("{platform}", "{capture_id}")
-    and pileup_targets() the values, so both build the path one way."""
-    return str(qc_dir / platform / capture_id / name)
+    <name>, as a string; for barcode_set "empties", in that folder's empties/
+    subfolder, with the same name. Rules pass the wildcards ("{platform}",
+    "{capture_id}") and pileup_targets() the values, so both build the path one
+    way."""
+    folder = qc_dir / platform / capture_id
+    if barcode_set == "empties":
+        folder = folder / "empties"
+    return str(folder / name)
 
 
 # The panel files each capture gets under qc: true (rules/qc.smk, qc_panel_records).
@@ -121,6 +126,26 @@ def qc_ref_fasta(wildcards):
 
 def qc_ref_fai(wildcards):
     return _qc_fai if QC_REF_FASTA else []
+
+
+# The tables collect_pileup_tables (rules/qc.smk) writes for each capture under
+# qc: true, from one pass over its engines' matrices, for each barcode set that
+# ran (qc_path(): the empties set's in the empties/ subfolder).
+QC_PILEUP_TABLES = ["matrices.pileup.tsv"]
+
+
+def pileup_table_outputs(platform, capture_id):
+    """{output name: path} of collect_pileup_tables for one capture: the unit of
+    each table (`matrices`), with `empties_` in front for the empties set. Rules
+    pass the wildcards ("{platform}", "{capture_id}") and pileup_targets() the
+    values, so both build the paths one way."""
+    out = {}
+    for name in QC_PILEUP_TABLES:
+        unit = name.split(".")[0]
+        for barcode_set, prefix in [("cells", ""), ("empties", "empties_")]:
+            if barcode_set in barcode_sets:
+                out[prefix + unit] = qc_path(platform, capture_id, name, barcode_set)
+    return out
 
 
 def lookup(field):
@@ -236,11 +261,12 @@ def pileup_targets():
     # Additive QC summary (goal-1: reads the outputs above, changes nothing).
     if config.get("qc", True):
         targets.append(str(out_dir / "qc/cohort_metrics.csv"))
-        # The panel files of each capture (read from its site VCF only).
+        # The panel files and the pileup tables of each capture (rules/qc.smk).
         for capture_id, row in captures.iterrows():
             targets += [
                 qc_path(row["platform"], capture_id, name) for name in QC_PANEL_OUTPUTS
             ]
+            targets += pileup_table_outputs(row["platform"], capture_id).values()
     return targets
 
 

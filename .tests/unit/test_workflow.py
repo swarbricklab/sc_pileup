@@ -544,6 +544,7 @@ QC_ALLOWED_RULES = {
     "all",  # the target rule: planned whenever another rule is
     "capture_metrics",
     "cohort_metrics",
+    "collect_pileup_tables",
     "qc_panel_axis",
     "qc_panel_records",
     "souporcell_scan_depth",  # reads the BAM again; only with qc_scan_depth
@@ -1548,6 +1549,39 @@ def test_qc_io_imports_beside_a_script(w):
     assert Path(dictionary) == (wf / "schemas/qc_columns.tsv").resolve(), dictionary
 
 
+def test_qc_io_streams_matrix_market(w):
+    entries = [(r, c, r * c) for r in range(1, 6) for c in range(1, 6)]
+    files = {
+        "cellsnp.mtx": _mtx_text("integer", 5, 5, entries, "\t", "%"),
+        "vartrix.mtx": _mtx_text("real", 5, 5, entries, " ", "% written by sprs"),
+    }
+    for name, text in files.items():
+        w.path(name).write_text(text)
+    _gz(w.path("cellsnp.mtx.gz"), files["cellsnp.mtx"])
+    for name in ["cellsnp.mtx", "vartrix.mtx", "cellsnp.mtx.gz"]:
+        h = qc_io.read_mtx_header(w.path(name))
+        assert (h.n_rows, h.n_cols, h.n_entries, h.n_header_lines) == (5, 5, 25, 3)
+        chunks = list(qc_io.iter_mtx(w.path(name), chunk_size=10))
+        assert [len(c[0]) for c in chunks] == [10, 10, 5], name
+        got = [tuple(int(x) for x in e) for c in chunks for e in zip(*c)]
+        assert got == entries and chunks[0][2].dtype.kind == "i", name
+    w.path("frac.mtx").write_text(_mtx_text("real", 2, 2, [(1, 1, 0.5)], " ", "%"))
+    try:
+        list(qc_io.iter_mtx(w.path("frac.mtx")))
+    except ValueError as e:
+        assert "a value is not an integer" in str(e), e
+    else:
+        raise AssertionError("a fraction in a count matrix passed")
+    assert list(qc_io.iter_mtx(w.path("frac.mtx"), values="float"))[0][2].tolist() == [0.5]
+    w.path("empty.mtx").write_text(_mtx_text("integer", 3, 2, [], "\t", "%"))
+    assert list(qc_io.iter_mtx(w.path("empty.mtx"))) == []
+    # What it does not check, as its docstring says: an entry count other than
+    # the size line's and an index outside the dimensions pass as written.
+    w.path("loose.mtx").write_text(_mtx_text("integer", 2, 2, [(3, 9, 1)], "\t", "%")
+                                   .replace("2\t2\t1\n", "2\t2\t5\n"))
+    assert [e.tolist() for e in next(qc_io.iter_mtx(w.path("loose.mtx")))] == [[3], [9], [1]]
+
+
 def _check(w, files, dictionary=None):
     """(exit code, report) of check_qc_tables.py over a folder of `files`."""
     d = w.path("tables")
@@ -1729,7 +1763,8 @@ def test_outs_qc_default_and_override(w):
 
     default, plan, jobs = qc_dir_and_jobs({"qc": True})
     assert default == str(w.out / "qc"), default
-    assert str(w.out / "qc/short/cap1/panel_records.pileup.tsv.gz") in plan, plan
+    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv"]:
+        assert str(w.out / "qc/short/cap1" / f) in plan, (f, plan)
     elsewhere = w.path("elsewhere/qc")
     custom, custom_plan, custom_jobs = qc_dir_and_jobs(
         {"qc": True, "outs": {"qc": str(elsewhere)}}, moved=elsewhere)
@@ -1738,13 +1773,345 @@ def test_outs_qc_default_and_override(w):
     # moved folder written back, every job is as it was. The metrics CSVs stay
     # under <outs.root>/qc.
     assert custom_jobs == jobs, (custom_jobs, jobs)
-    assert set(jobs) >= {"capture_metrics", "cohort_metrics", "qc_panel_axis", "qc_panel_records"}
-    assert str(elsewhere / "short/cap1/panel_records.pileup.tsv.gz") in custom_plan, custom_plan
+    assert set(jobs) >= {"capture_metrics", "cohort_metrics", "qc_panel_axis", "qc_panel_records",
+                         "collect_pileup_tables"}
+    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv"]:
+        moved_path, default_path = elsewhere / "short/cap1" / f, w.out / "qc/short/cap1" / f
+        assert str(moved_path) in custom_plan and str(default_path) not in custom_plan, f
     for f in ["cohort_metrics.csv", "short/cap1.metrics.csv"]:
         assert str(w.out / "qc" / f) in custom_plan and str(elsewhere / f) not in custom_plan
     w.write_config({"outs": {"qcc": "x"}})              # the outs block stays closed
     res = w.snakemake(dry=True, check=False)
     assert res.returncode != 0 and "qcc" in res.stdout + res.stderr
+
+
+# --------------------------------------------------------------------------- #
+# The pileup tables (rule collect_pileup_tables, scripts/collect_pileup_tables.py),
+# read from fake_pileup's matrices
+# --------------------------------------------------------------------------- #
+PILEUP_TABLE_FILES = {"matrices": "matrices.pileup.tsv"}
+# The columns of matrices.pileup.tsv after its key and status, in this order.
+MATRIX_CHECKS = [
+    "n_rows_header", "n_cols_header", "n_entries_header", "n_entries_lines",
+    "n_rows_axis", "n_cols_axis", "n_cols_axis_repeated",
+    "n_entries_row_out_of_range", "n_entries_col_out_of_range", "n_entries_repeated",
+    "n_entries_non_integer", "n_entries_negative", "n_entries_zero",
+    "n_rows_with_entry", "n_rows_with_positive", "n_cols_with_entry", "n_cols_with_positive",
+    "n_entries_without_dp_entry", "n_entries_above_dp", "n_rows_sum_differs_from_base_info",
+    "n_lines_unpaired", "n_zero_lines"]
+_ = None  # an empty value: the check does not apply to the file
+# fake_pileup's matrices, counted by hand from the FAKE_* tables.
+#  cellsnp: 10 rows (FAKE_CELLSNP_RECORDS) x 4 barcodes. DP has an entry wherever
+#    REF + ALT > 0 (15; every row but the other-bases-only record 11), AD wherever
+#    ALT > 0 (9, on 7 rows), OTH wherever other > 0 (3: records 3, 9 and 11, in
+#    two barcodes). Every value is above 0 and every row sum equals the base VCF.
+#  popscle: 10 SNPs x 4 droplets; a plp line per (record, barcode) of FAKE_UMIS on
+#    those records (18), which touch every SNP and every droplet.
+#  souporcell: 11 rows (FAKE_SCAN_RECORDS) x 4 barcodes; one line list for both
+#    files, 20 lines (none on the two-ALT record 4). 11 lines are 0 in ref.mtx
+#    and 11 in alt.mtx, 4 of them the same lines (the zero lines of records 3 and
+#    9 and of the deletion's two rows). REF is above 0 on 8 rows and in 3
+#    barcodes (TTTT-1 has none), ALT on 7 rows and in all 4 barcodes.
+FAKE_MATRIX_CHECKS = {
+    ("cellsnp", "AD"): (10, 4, 9, 9, 10, 4, 0, 0, 0, 0, 0, 0, 0, 7, 7, 4, 4, 0, 0, 0, _, _),
+    ("cellsnp", "DP"): (10, 4, 15, 15, 10, 4, 0, 0, 0, 0, 0, 0, 0, 9, 9, 4, 4, _, _, 0, _, _),
+    ("cellsnp", "OTH"): (10, 4, 3, 3, 10, 4, 0, 0, 0, 0, 0, 0, 0, 3, 3, 2, 2, _, _, 0, _, _),
+    ("popscle", "plp"): (_, _, _, 18, 10, 4, 0, 0, 0, 0, _, _, _, 10, _, 4, _, _, _, _, _, _),
+    ("souporcell", "alt"): (11, 4, 20, 20, 11, 4, 0, 0, 0, 0, 0, 0, 11, 10, 7, 4, 4,
+                            _, _, _, 0, 4),
+    ("souporcell", "ref"): (11, 4, 20, 20, 11, 4, 0, 0, 0, 0, 0, 0, 11, 10, 8, 4, 3,
+                            _, _, _, 0, 4),
+}
+# The empties set: FAKE_EMPTY_RECORDS x 3 barcodes, one molecule each (REF at
+# record 1, ALT at record 7, other at record 8).
+FAKE_EMPTY_MATRIX_CHECKS = {
+    ("cellsnp", "AD"): (3, 3, 1, 1, 3, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, _, _),
+    ("cellsnp", "DP"): (3, 3, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, _, _, 0, _, _),
+    ("cellsnp", "OTH"): (3, 3, 1, 1, 3, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, _, _, 0, _, _),
+}
+
+
+# The columns of matrices.pileup.tsv on how each file begins, and popscle's
+# numbering: (banner_raw, n_comment_lines, n_rows_axis_misnumbered,
+# n_cols_axis_misnumbered). fake_pileup writes the engines' own first lines.
+FIRST_LINE_COLUMNS = ["banner_raw", "n_comment_lines", "n_rows_axis_misnumbered",
+                      "n_cols_axis_misnumbered"]
+CELLSNP_BANNER = "%%MatrixMarket matrix coordinate integer general"
+VARTRIX_BANNER = "%%MatrixMarket matrix coordinate real general"
+PLP_HEADER = "#DROPLET_ID SNP_ID ALLELES BASEQS"
+FAKE_FIRST_LINES = {
+    **{("cellsnp", m): (CELLSNP_BANNER, 1, _, _) for m in ["AD", "DP", "OTH"]},
+    ("popscle", "plp"): (PLP_HEADER, _, 0, 0),
+    **{("souporcell", m): (VARTRIX_BANNER, 1, _, _) for m in ["alt", "ref"]},
+}
+
+
+def _pileup_table_paths(w, sets=("cells", "empties")):
+    """{(set, unit): path} of cap1's pileup tables under the default outs.qc."""
+    qc = w.out / "qc/short/cap1"
+    return {(s, u): (qc / "empties" if s == "empties" else qc) / f
+            for s in sets for u, f in PILEUP_TABLE_FILES.items()}
+
+
+def _run_pileup_tables(w, sets=("cells", "empties")):
+    """Run collect_pileup_tables on w's finished tree, check that it is the only
+    job and that its tables pass the table check, and return {(set, unit):
+    frame} read with qc_io."""
+    paths = _pileup_table_paths(w, sets)
+    res = w.snakemake(list(paths.values()))
+    ran = re.findall(r"^(?:local)?rule (\w+):", res.stdout + res.stderr, re.M)
+    assert ran == ["collect_pileup_tables"], res.stdout + res.stderr
+    assert_qc_tables_pass(*paths.values())
+    return {k: qc_io.read_table(p) for k, p in paths.items()}
+
+
+def _rows_by(frame, key, columns):
+    """{key values: (status, values of `columns`, None where empty)}."""
+    out = {}
+    for rec in frame.to_dict("records"):
+        assert rec["capture_id"] == "cap1", rec
+        status = rec.get("matrix_status")
+        out[tuple(rec[k] for k in key)] = (
+            status, tuple(None if pd.isna(rec[c]) else int(rec[c]) for c in columns))
+    return out
+
+
+def _first_lines_by(frame):
+    """{(pileup_engine, matrix): the FIRST_LINE_COLUMNS values, None where empty}."""
+    out = {}
+    for rec in frame.to_dict("records"):
+        out[(rec["pileup_engine"], rec["matrix"])] = tuple(
+            None if pd.isna(rec[c]) or rec[c] == "" else
+            (rec[c] if c == "banner_raw" else int(rec[c]))
+            for c in FIRST_LINE_COLUMNS)
+    return out
+
+
+def _rewrite_gz(path, lines):
+    """_rewrite for a gzipped file."""
+    path.unlink()
+    _gz(path, "\n".join(lines) + "\n")
+
+
+def _gz_lines(path):
+    with gzip.open(path, "rt") as fh:
+        return fh.read().splitlines()
+
+
+def _rewrite(path, lines):
+    """Replace a file with `lines`. The file is removed first, so a file that is
+    a link is replaced and its target left as it is."""
+    path.unlink()
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_pileup_tables_matrices(w):
+    fake_pileup(w)
+    tables = _run_pileup_tables(w)
+    got = _rows_by(tables[("cells", "matrices")], ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    assert got == {k: ("read", v) for k, v in FAKE_MATRIX_CHECKS.items()}, got
+    got = _rows_by(tables[("empties", "matrices")], ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    assert got == {k: ("read", v) for k, v in FAKE_EMPTY_MATRIX_CHECKS.items()}, got
+    assert list(tables[("cells", "matrices")]["matrix"]) == ["AD", "DP", "OTH", "plp", "alt",
+                                                             "ref"]
+    assert _first_lines_by(tables[("cells", "matrices")]) == FAKE_FIRST_LINES
+    # The module's defaults (cellsnp only, cells only): the cellsnp rows alone, and
+    # no empties folder.
+    shutil.rmtree(w.out / "qc/short/cap1")
+    write_fake_config(w, {"engines": ["cellsnp"], "barcode_sets": ["cells"]})
+    tables = _run_pileup_tables(w, sets=("cells",))
+    got = _rows_by(tables[("cells", "matrices")], ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    assert got == {k: ("read", v) for k, v in FAKE_MATRIX_CHECKS.items() if k[0] == "cellsnp"}
+    assert not (w.out / "qc/short/cap1/empties").exists()
+
+
+def test_pileup_tables_record_departures(w):
+    # One tampered file per check. Each departure is a count, a file that cannot
+    # be parsed is a row marked unreadable, and the job and the table check pass.
+    dirs = fake_pileup(w)
+    cs, so, em = dirs["cellsnp"], dirs["souporcell"], dirs["empties_cellsnp"]
+    # DP: a size line that states 20 entries over 15 lines.
+    dp = (cs / "cellSNP.tag.DP.mtx").read_text().splitlines()
+    _rewrite(cs / "cellSNP.tag.DP.mtx", dp[:2] + ["10\t4\t20"] + dp[3:])
+    # AD: barcode AAAA-1 (column 1) at record 2 (row 2) gets ALT 3 where DP is 1,
+    # and a line on row 99 of 10.
+    ad = (cs / "cellSNP.tag.AD.mtx").read_text().splitlines()
+    assert "2\t1\t1" in ad
+    _rewrite(cs / "cellSNP.tag.AD.mtx", ad[:2] + ["10\t4\t10"]
+             + [("2\t1\t3" if ln == "2\t1\t1" else ln) for ln in ad[3:]] + ["99\t1\t3"])
+    # OTH: its first entry written twice.
+    oth = (cs / "cellSNP.tag.OTH.mtx").read_text().splitlines()
+    _rewrite(cs / "cellSNP.tag.OTH.mtx", oth[:2] + ["10\t4\t4"] + oth[3:] + oth[3:4])
+    # vartrix: the first two lines of alt.mtx swapped, and one more zero line (on
+    # the two-ALT record's row 4) at the end of both files.
+    for name in ["ref", "alt"]:
+        m = (so / (name + ".mtx")).read_text().splitlines()
+        body = m[3:]
+        if name == "alt":
+            body = [body[1], body[0]] + body[2:]
+        _rewrite(so / (name + ".mtx"), m[:2] + ["11 4 21"] + body + ["4 1 0"])
+    # The empties set: DP with a value that is not a number, AD with -1 and OTH
+    # with 0.5 in place of their one entry.
+    for name, value in [("DP", "x"), ("AD", "-1"), ("OTH", "0.5")]:
+        m = (em / f"cellSNP.tag.{name}.mtx").read_text().splitlines()
+        _rewrite(em / f"cellSNP.tag.{name}.mtx",
+                 m[:3] + ["\t".join(m[3].split("\t")[:2] + [value])] + m[4:])
+    tables = _run_pileup_tables(w)
+    got = _rows_by(tables[("cells", "matrices")], ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    want = {k: ("read", v) for k, v in FAKE_MATRIX_CHECKS.items()}
+    want[("cellsnp", "DP")] = ("read", (10, 4, 20, 15, 10, 4, 0, 0, 0, 0, 0, 0, 0, 9, 9, 4, 4,
+                                        _, _, 0, _, _))
+    want[("cellsnp", "AD")] = ("read", (10, 4, 10, 10, 10, 4, 0, 1, 0, 0, 0, 0, 0, 7, 7, 4, 4,
+                                        0, 1, 1, _, _))
+    want[("cellsnp", "OTH")] = ("read", (10, 4, 4, 4, 10, 4, 0, 0, 0, 1, 0, 0, 0, 3, 3, 2, 2,
+                                         _, _, 1, _, _))
+    want[("souporcell", "alt")] = ("read", (11, 4, 21, 21, 11, 4, 0, 0, 0, 0, 0, 0, 12, 11, 7,
+                                            4, 4, _, _, _, 2, 5))
+    want[("souporcell", "ref")] = ("read", (11, 4, 21, 21, 11, 4, 0, 0, 0, 0, 0, 0, 12, 11, 8,
+                                            4, 3, _, _, _, 2, 5))
+    assert got == want, got
+    got = _rows_by(tables[("empties", "matrices")], ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    assert got == {
+        # AD read beside a DP that could not be: its two checks against DP empty.
+        ("cellsnp", "AD"): ("read_sibling_unreadable", (3, 3, 1, 1, 3, 3, 0, 0, 0, 0, 0, 1, 0,
+                                                        1, 0, 1, 0, _, _, 1, _, _)),
+        ("cellsnp", "DP"): ("unreadable", (_, _, _, _, 3, 3, 0) + (_,) * 15),
+        ("cellsnp", "OTH"): ("read", (3, 3, 1, 1, 3, 3, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0,
+                                      _, _, 1, _, _)),
+    }, got
+    log = (w.logs / "qc/short/cap1/pileup_tables.log").read_text()
+    assert "cellsnp DP could not be read" in log, log
+
+
+def test_pileup_tables_record_more_departures(w):
+    # The departures test_pileup_tables_record_departures leaves out: a column
+    # out of range, an AD entry where DP has none, a 0 in a cellSNP-lite matrix, a
+    # barcode written twice, a vartrix file that cannot be parsed beside one with
+    # an extra comment line, and popscle's files out of their numbering.
+    dirs = fake_pileup(w)
+    cs, so, ps = dirs["cellsnp"], dirs["souporcell"], dirs["popscle"]
+    # cellsnp: AAAA-1 written again as a fifth barcode; DP gains a line at column
+    # 9; AD gains ALT 1 at record 3 (row 3) of AAAA-1 (column 1), which has other
+    # bases only there and so no DP entry, and a 0 at row 1, column 1 (DP 1).
+    _rewrite(cs / "cellSNP.samples.tsv", sorted(FAKE_CELLS) + ["AAAA-1"])
+    dp = (cs / "cellSNP.tag.DP.mtx").read_text().splitlines()
+    _rewrite(cs / "cellSNP.tag.DP.mtx", dp[:2] + ["10\t4\t16"] + dp[3:] + ["1\t9\t1"])
+    ad = (cs / "cellSNP.tag.AD.mtx").read_text().splitlines()
+    assert "3\t1\t1" not in ad and "1\t1\t0" not in ad
+    _rewrite(cs / "cellSNP.tag.AD.mtx", ad[:2] + ["10\t4\t11"] + ad[3:] + ["3\t1\t1", "1\t1\t0"])
+    # vartrix: alt.mtx is not a MatrixMarket file; ref.mtx has a second comment line.
+    _rewrite(so / "alt.mtx", ["garbage"])
+    ref = (so / "ref.mtx").read_text().splitlines()
+    _rewrite(so / "ref.mtx", ref[:2] + ["% a second comment line"] + ref[2:])
+    # popscle: DROPLET_IDs reversed, SNP_IDs from 1, and plp gains a line out of
+    # range on both numbers and a copy of its first data line.
+    cel = _gz_lines(ps / "pileup.cel.gz")
+    ids = [ln.split("\t", 1)[0] for ln in cel[1:]][::-1]
+    _rewrite_gz(ps / "pileup.cel.gz", cel[:1] + [i + "\t" + ln.split("\t", 1)[1]
+                                                 for i, ln in zip(ids, cel[1:])])
+    var = _gz_lines(ps / "pileup.var.gz")
+    _rewrite_gz(ps / "pileup.var.gz", var[:1] + [str(int(ln.split("\t", 1)[0]) + 1) + "\t"
+                                                 + ln.split("\t", 1)[1] for ln in var[1:]])
+    plp = _gz_lines(ps / "pileup.plp.gz")
+    _rewrite_gz(ps / "pileup.plp.gz", plp + ["4\t-1\t0\tF", plp[1]])
+    tables = _run_pileup_tables(w, sets=("cells",))
+    m = tables[("cells", "matrices")]
+    got = _rows_by(m, ["pileup_engine", "matrix"], MATRIX_CHECKS)
+    want = {
+        ("cellsnp", "AD"): ("read", (10, 4, 11, 11, 10, 5, 1, 0, 0, 0, 0, 0, 1, 8, 8, 4, 4,
+                                     1, 0, 1, _, _)),
+        ("cellsnp", "DP"): ("read", (10, 4, 16, 16, 10, 5, 1, 0, 1, 0, 0, 0, 0, 9, 9, 4, 4,
+                                     _, _, 0, _, _)),
+        ("cellsnp", "OTH"): ("read", (10, 4, 3, 3, 10, 5, 1, 0, 0, 0, 0, 0, 0, 3, 3, 2, 2,
+                                      _, _, 0, _, _)),
+        ("popscle", "plp"): ("read", (_, _, _, 20, 10, 4, 0, 1, 1, 1, _, _, _, 10, _, 4,
+                                      _, _, _, _, _, _)),
+        # alt cannot be parsed, so ref's checks against it are empty.
+        ("souporcell", "alt"): ("unreadable", (_, _, _, _, 11, 4, 0) + (_,) * 15),
+        ("souporcell", "ref"): ("read_sibling_unreadable", (11, 4, 20, 20, 11, 4, 0, 0, 0, 0,
+                                                            0, 0, 11, 10, 8, 4, 3, _, _, _,
+                                                            _, _)),
+    }
+    assert got == want, got
+    first = dict(FAKE_FIRST_LINES)
+    first[("popscle", "plp")] = (PLP_HEADER, _, 10, 4)
+    first[("souporcell", "alt")] = ("garbage", _, _, _)
+    first[("souporcell", "ref")] = (VARTRIX_BANNER, 2, _, _)
+    assert _first_lines_by(m) == first, _first_lines_by(m)
+    log = (w.logs / "qc/short/cap1/pileup_tables.log").read_text()
+    assert "souporcell alt could not be read" in log, log
+
+
+def _run_collector(w, name, inputs, check=True):
+    """collect_pileup_tables.py from the command line on `inputs` ({input name:
+    path}), writing matrices.pileup.tsv in its own folder: (the completed
+    process, the table read with qc_io or None, the log's text)."""
+    d = w.path("collector_" + name)
+    d.mkdir()
+    cmd = [sys.executable, str(SCRIPTS / "collect_pileup_tables.py"), "--capture-id", "cap1",
+           "--log", str(d / "run.log"), "--output", f"matrices={d / 'matrices.pileup.tsv'}"]
+    for k, v in inputs.items():
+        cmd += ["--input", f"{k}={v}"]
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if check:
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert_qc_tables_pass(d / "matrices.pileup.tsv")
+    table = d / "matrices.pileup.tsv"
+    log = (d / "run.log").read_text() if (d / "run.log").exists() else ""
+    return res, qc_io.read_table(table) if table.exists() else None, log
+
+
+def test_pileup_tables_popscle_first_line(w):
+    # popscle's reader takes each file's first line as its header, and so does
+    # the collector: a plp without its header line loses its first data line,
+    # and banner_raw shows which line was taken. A plp that cannot be
+    # decompressed is unreadable, with its axes filled.
+    ps = fake_pileup(w)["popscle"]
+    plp = _gz_lines(ps / "pileup.plp.gz")
+    assert plp[0] == PLP_HEADER.replace(" ", "\t") and plp[1] == "0\t0\t0\tF"
+    for name, edit, status, values, banner in [
+        ("no_header", lambda p: _rewrite_gz(p, plp[1:]), "read",
+         (_, _, _, 17, 10, 4, 0, 0, 0, 0, _, _, _, 10, _, 4) + (_,) * 6, "0 0 0 F"),
+        ("not_gzip", lambda p: p.write_bytes(b"\x1f\x8b not gzip"), "unreadable",
+         (_, _, _, _, 10, 4, 0) + (_,) * 15, None),
+    ]:
+        files = {f: w.path(f"{name}.{f}.gz") for f in ["var", "cel", "plp"]}
+        for f, path in files.items():
+            shutil.copy(ps / f"pileup.{f}.gz", path)
+        edit(files["plp"])
+        res, table, log = _run_collector(w, name, {"popscle_" + f: p for f, p in files.items()})
+        assert _rows_by(table, ["pileup_engine", "matrix"], MATRIX_CHECKS) == {
+            ("popscle", "plp"): (status, values)}, (name, table)
+        assert _first_lines_by(table) == {("popscle", "plp"): (banner, _, 0, 0)}, name
+    assert "popscle plp could not be read" in log, log
+
+
+def test_pileup_tables_stop_on_memory_error(w):
+    # Only a file that cannot be opened or parsed is recorded as unreadable. Out
+    # of memory, the job stops and writes no table, so a sound file is never
+    # recorded as broken. The collector runs with qc_io.iter_mtx made to raise
+    # MemoryError, as reading a matrix too large for the job would.
+    cs = fake_pileup(w)["cellsnp"]
+    d = w.path("collector_memory")
+    d.mkdir()
+    args = ["--capture-id", "cap1", "--log", str(d / "run.log"),
+            "--output", f"matrices={d / 'matrices.pileup.tsv'}"]
+    for f, name in [("base", "base.vcf.gz"), ("samples", "samples.tsv"), ("dp", "tag.DP.mtx"),
+                    ("ad", "tag.AD.mtx"), ("oth", "tag.OTH.mtx")]:
+        args += ["--input", f"cellsnp_{f}={cs / ('cellSNP.' + name)}"]
+    script = SCRIPTS / "collect_pileup_tables.py"
+    code = ("import runpy, sys\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import qc_io\n"
+            "def no_memory(*args, **kwargs):\n"
+            "    raise MemoryError('made up by the unit test')\n"
+            "qc_io.iter_mtx = no_memory\n"
+            f"sys.argv = [{str(script)!r}] + {args!r}\n"
+            f"runpy.run_path({str(script)!r}, run_name='__main__')\n")
+    res = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True)
+    assert res.returncode != 0 and "MemoryError" in res.stderr, res.stdout + res.stderr
+    assert not (d / "matrices.pileup.tsv").exists()
+    assert "could not be read" not in (d / "run.log").read_text()
 
 
 # --------------------------------------------------------------------------- #
@@ -2522,10 +2889,10 @@ def _panel_workdir(w, vcf_text):
 def test_panel_records_fake_panel(w):
     fake_pileup(w)
     # On the finished tree a dry run plans the two panel rules once, beside the
-    # metrics rules, and nothing that piles.
+    # metrics rules and the pileup tables, and nothing that piles.
     plan, out = planned_rules(w)
     assert plan == {"all": 1, "capture_metrics": 1, "cohort_metrics": 1,
-                    "qc_panel_axis": 1, "qc_panel_records": 1}, out
+                    "collect_pileup_tables": 1, "qc_panel_axis": 1, "qc_panel_records": 1}, out
     paths = _panel_paths(w)
     res = w.snakemake(paths)
     assert _ran(res) == ["qc_panel_axis", "qc_panel_records"], res.stdout + res.stderr
