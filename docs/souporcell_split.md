@@ -65,7 +65,10 @@ coherent, non-`temp()` product.
   (optional; samtools 1.22 by default). As in souporcell, a record at `POS`
   with a REF of length `L` is tested at depth positions `POS-1 .. POS+L-2`,
   one base before itself, and is written once for each run of consecutive
-  in-range positions among them.
+  in-range positions among them. The scan deletes the depth it read. With
+  `qc_scan_depth: true` a second pass keeps it, with the depth at each
+  record's own bases, in `panel_records.pileup.scan.tsv.gz`
+  (`docs/qc_tables.md`).
 - **vartrix**: `vartrix --mapq 30 -b remapped_sorted.bam -c barcodes.tsv --scoring-method coverage --threads N --ref-matrix ref.mtx --out-matrix alt.mtx -v covered.vcf --fasta FASTA --umi`
 
 ## Chromosome-split optimisation — partial

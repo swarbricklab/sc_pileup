@@ -6,6 +6,8 @@
 # (default on). Cohort CSV: one row per capture x engine x barcode_set
 # (`cells`, plus `empties` -- cellsnp only -- when barcode_sets includes it).
 # The per-capture QC tables (docs/qc_tables.md) follow the metrics rules.
+# The scan-depth table at the end has its own switch, `qc_scan_depth` (default
+# off), because it reads the BAM again.
 
 
 def _capture_metric_inputs(wildcards):
@@ -120,3 +122,54 @@ rule qc_panel_records:
         logs / "qc/{platform}/{capture_id}/panel_records.log",
     script:
         "../scripts/qc_panel_records.py"
+
+
+# --- The depth the covered-variant scan judged (qc_scan_depth: true) ----------
+# souporcell_covered_variants reads depth at the positions each record is tested
+# at and deletes it. These two rules read the BAM again to keep it: the scan's
+# own samtools call, on the BAM and site VCF the scan reads (souporcell_bam,
+# sites_vcf_input) with its min_cov and max_cov, over the tested positions and
+# the record's own bases (scripts/scan_depth.sh). Then the table
+# panel_records.pileup.scan.tsv.gz and its record with a self-check against
+# variants.vcf (scripts/scan_depth_table.py). The BAM pass is why this has its
+# own switch rather than `qc`. Its per-record output is kept, so that a change
+# to the table script runs the script again and not the BAM pass. The unit
+# tests' rerun guard digests souporcell_scan_depth and its script, so an edit to
+# either shows there. docs/qc_tables.md.
+rule souporcell_scan_depth:
+    input:
+        bam=souporcell_bam,
+        bai=souporcell_bai,
+        vcf=sites_vcf_input,
+        script=str(Path(workflow.basedir) / "scripts/scan_depth.sh"),
+    output:
+        depth=qc_path(
+            "{platform}", "{capture_id}", "panel_records.pileup.scan.depth.txt.gz"
+        ),
+    log:
+        logs / "qc/{platform}/{capture_id}/scan_depth.log",
+    container:
+        # The scan's image (rules/common.smk), so the depth is samtools' own.
+        SAMTOOLS_DEPTH_CONTAINER
+    params:
+        min_cov=config["params"]["souporcell"]["min_cov"],
+        max_cov=config["params"]["souporcell"]["max_cov"],
+    shell:
+        """
+        bash {input.script} {input.bam} {input.vcf} {params.min_cov} \
+            {params.max_cov} {output.depth} 2>{log}
+        """
+
+
+rule souporcell_scan_depth_table:
+    input:
+        depth=rules.souporcell_scan_depth.output.depth,
+        vcf=sites_vcf_input,
+        variants=out_dir / "souporcell/{platform}/{capture_id}/variants.vcf",
+    output:
+        table=qc_path("{platform}", "{capture_id}", "panel_records.pileup.scan.tsv.gz"),
+        check=qc_path("{platform}", "{capture_id}", "panel_records.pileup.scan.json"),
+    log:
+        logs / "qc/{platform}/{capture_id}/scan_depth_table.log",
+    script:
+        "../scripts/scan_depth_table.py"
