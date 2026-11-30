@@ -67,6 +67,14 @@ barcode_sets: [cells]
 # genotypes, so they need the same access as the panel VCF. Set false to skip.
 # See workflow/rules/qc.smk.
 qc: true
+# The read depth the souporcell engine's covered-variant scan tests for each
+# panel record, which the scan deletes, and the depth at the record's own bases:
+# <outs.qc>/<platform>/<capture_id>/panel_records.pileup.scan.tsv.gz, with a
+# check that it rebuilds variants.vcf (docs/qc_tables.md). It reads each
+# capture's BAM again with the scan's own samtools call, about as long as the
+# scan itself on a 200,000-record panel and longer on a 6-million-record one,
+# so it has its own switch. Off unless set; it does not depend on `qc`.
+qc_scan_depth: false
 
 # -- What kind of site VCF this is -- #
 # germline : a common-SNP / per-pool demux panel (default).

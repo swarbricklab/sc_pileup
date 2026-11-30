@@ -74,6 +74,12 @@ as the panel VCF, and `outs.qc` can put it elsewhere. The souporcell engine's
 tree, while a tree of cellsnp or popscle alone held nothing derived from
 genotypes before these tables.
 
+`qc_scan_depth: true` (default `false`) adds `panel_records.pileup.scan.tsv.gz`
+there for each capture the souporcell engine runs on: the read depth the
+covered-variant scan tests for each panel record, which the scan deletes, the
+depth at the record's own bases, and a check that the table rebuilds
+`variants.vcf`. It reads the BAM again, so it is not part of `qc: true`.
+
 ### Somatic site panels (`panel_kind: somatic`)
 
 Pointing the engines at a somatic (Track A) site VCF instead of a germline demux
@@ -307,6 +313,11 @@ barcode list as links into a cache folder, as a consumer's tree has them.
   the shipped `config/config.yaml` with only its paths filled in. Snakemake
   compares the params, input files and image of such a record with the current
   ones to decide whether to run a job again.
+
+A QC rule that is costly to run again, such as `souporcell_scan_depth`, which
+reads the BAM, is also listed in `QC_COSTLY_RULES`: the dry run may plan it, and
+its text, the files it runs and its jobs, under configs that switch it on, are
+digested like those of the other rules.
 
 The fabricated outputs are newer than every checked-out file and the tree holds
 no records, so the dry run cannot see a script that a checkout makes newer than

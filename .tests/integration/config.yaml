@@ -23,6 +23,11 @@ outs:
 
 engines: [cellsnp, popscle, souporcell]
 
+# The scan-depth table (off by default; one more samtools depth pass over the
+# fixture BAM), so the fixture check covers it and its check against
+# variants.vcf.
+qc_scan_depth: true
+
 panel:
   build_in_workflow: false
   common_sites: null

@@ -50,6 +50,15 @@ properties:
   qc:
     type: boolean
     description: Whether to emit per-engine QC metrics.
+  qc_scan_depth:
+    type: boolean
+    default: false
+    description: >-
+      Whether to write panel_records.pileup.scan.tsv.gz under
+      <outs.qc>/<platform>/<capture_id>/ for each capture the souporcell engine
+      runs on: the read depth the covered-variant scan tests for each panel
+      record and at the record's own bases. It reads the BAM again (one
+      samtools depth pass), so it is off by default and separate from qc.
   panel_kind:
     type: string
     enum: [germline, somatic]

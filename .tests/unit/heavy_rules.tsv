@@ -1,5 +1,6 @@
-# Digests of every rule outside QC_ALLOWED_RULES (.tests/unit/test_workflow.py),
-# of every file under workflow/scripts/ or tools/ that such a rule runs or reads,
+# Digests of every rule outside QC_ALLOWED_RULES or in QC_COSTLY_RULES
+# (.tests/unit/test_workflow.py), of every file under workflow/scripts/ or
+# tools/ that such a rule runs or reads,
 # and of what Snakemake records of such a rule's jobs. An edit that changes one
 # can make Snakemake run a pileup again on a finished capture; see "The pileup
 # rerun guard" in test_workflow.py. A row covers:
@@ -32,6 +33,7 @@ rule	somatic_site_types	5407ba16d7921cfe9cb5f877eec05650405a0e87e8a2b5549306b0d4
 rule	somatic_snv_sites	ff2c83de61b10950d32acf84059958ad38e00564be15842b019b701e24728ef6
 rule	souporcell_covered_variants	006c4d6dbc0fc67722eb473b3fbd382d29c1ca5051c3a8009f328e67c656e144
 rule	souporcell_remap	f0c94557e9529b880ef21de8e053659239574cb26ab44066116ea66ef40898b9
+rule	souporcell_scan_depth	d29c9051da9b31e5447a95ca2106f8f19c3cc2cb6124acf35081744a2be55440
 rule	souporcell_vartrix	de8b43988c549e99abd3d2202a35719c7caec1fb2078c81561da3fe3d11db3e9
 rule	split_bam_by_chromosome	27123663fc2ff09fd605c733a304ce5cb6a1f67e9a45a7e2d864ec10737e469b
 rule	split_vcf_by_chromosome	8e788e787d793437cb20c1530a6561d7191105c67781d9889426a56f93ed45af
@@ -42,6 +44,7 @@ file	workflow/scripts/check_site_types.sh	56983c5065e5b9b4088e6d5a97d1830e5d6035
 file	workflow/scripts/covered_variants.sh	5f4cf6cee61b589539bd5f3467578fdbf4b28964430a28bc647c60c00a09f8ec
 file	workflow/scripts/merge_cel.py	3edf36141067a1118b715a48fd1c4c92dd2e71ad3a19362a0abed0832a68d728
 file	workflow/scripts/merge_var.py	e803ef1f39e6d8e033d2a703db58d18f8c9cb0bff45676d4840ce74ae65df33a
+file	workflow/scripts/scan_depth.sh	3d4d4d7e73a68fd498ff28ee6771730bc1f8307f18cb9a9ce1fc940059d64581
 file	workflow/scripts/select_empty_barcodes.py	9b00ef7820d0cd5cdcff435edc72947af407401572ba1e93354e48562cbcf5ca
 file	workflow/scripts/wrangle_plp.py	cc8661bd4eff6426a50399562f55b3aa1e1b0dd0d1e82ab5d237513e5cc2f537
 file	workflow/scripts/wrangle_umi.py	d9d5340e92c86813e7d181f07426e7761f1c67f9fec9e1075a1695a413a1c0d1
@@ -59,6 +62,7 @@ jobs	somatic_site_types	9267e9462472d6dc82ec1f261c8a133888e75c4dd84ba1be5310a067
 jobs	somatic_snv_sites	c6c4b4af2856cf2ebfafff13a8a980d1560404a4a7bb732eccf4cd782d358c56
 jobs	souporcell_covered_variants	bb9cf8d898ac2e6cd5b5ae7a26a8af11e00fcab96d458ff97584c6abbfb9ed7a
 jobs	souporcell_remap	b0f5f27905f1dfb2eacea3b2f65f67f83503210c07f37be6f98ec08bd1b79cf4
+jobs	souporcell_scan_depth	1b442fbf8a01645255ba215cb1f02eb28d4c558bf5495fbf2064e79e04c41692
 jobs	souporcell_vartrix	f936ef76fe413f0e4ae4d01d93d66e064e52518a469e82204616a79e8cf87d93
 jobs	split_bam_by_chromosome	dd3ae184d9c43b045112afb925e1848f36331c4c3061703f8133f6b44dd70813
 jobs	split_vcf_by_chromosome	843c13cea71475df5941071fa6a3bbaffe62edb61eb01bd1fc94b490feb4daa3

@@ -98,6 +98,24 @@ set-resources:
     mem: "4GB"
     runtime: 480
     queue: normalsr
+  # qc_scan_depth only. The scan's samtools call again, over the positions it
+  # tests and each record's own bases (scripts/scan_depth.sh), then awk over
+  # every reported position, held in memory. Run alone on cohort captures: 31
+  # CPU-s at 28 MB on a 1.5 GB BAM with a 202,699-record panel; 447 and 745
+  # CPU-s at 0.80 and 0.94 GB on 12 and 51 GB BAMs with 6-million-record
+  # panels, where awk holds 10 to 12 million positions. 480 min as for the
+  # scan, which leaves room for an older samtools.
+  souporcell_scan_depth:
+    threads: 1
+    mem: "4GB"
+    runtime: 480
+    queue: normalsr
+  # Run alone on the same captures: 2 CPU-s at 0.14 GB on the 202,699-record
+  # panel; 54 and 63 CPU-s at 2.6 and 2.9 GB on the 6-million-record ones.
+  souporcell_scan_depth_table:
+    threads: 1
+    mem: "6GB"  # about twice the 2.9 GB peak
+    runtime: 30
   # 16 threads and 32GB, kept for speed. In a cohort re-pile of 138 captures,
   # vartrix kept a median of 41 per cent of these CPUs busy, for 1,935.6 SU.
   # Two cheaper, slower settings were measured and can be swapped in when SU

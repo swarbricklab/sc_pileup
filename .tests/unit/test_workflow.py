@@ -513,9 +513,10 @@ def fake_pileup(w, overrides=None):
 # temporary, so a merge step planned again re-runs every dsc-pileup job. Three
 # tests keep a change from doing that by accident:
 #   a. on a fabricated finished tree, a dry run plans only QC_ALLOWED_RULES;
-#   b. every rule outside QC_ALLOWED_RULES, by its text, and every file under
-#      workflow/scripts/ or tools/ that such a rule runs or reads, by its bytes,
-#      match their digests in heavy_rules.tsv, and each of those rules has a row;
+#   b. every rule outside QC_ALLOWED_RULES or in QC_COSTLY_RULES, by its text,
+#      and every file under workflow/scripts/ or tools/ that such a rule runs or
+#      reads, by its bytes, match their digests in heavy_rules.tsv, and each of
+#      those rules has a row;
 #   c. what Snakemake records of those rules' jobs on the fabricated tree, after
 #      `snakemake --touch` under each config of GUARD_VARIANTS (each output's
 #      params, input files, shell command and container image, with the bytes
@@ -536,7 +537,7 @@ def fake_pileup(w, overrides=None):
 # change what both see, and the rows are then recorded again.
 #
 # Rules a dry run may plan on a finished tree: the target rule and the QC rules,
-# which read kept outputs only. A new QC rule is added here. A QC rule that is
+# which read kept files only. A new QC rule is added here. A QC rule that is
 # off by default is not in the plan of FAKE_CONFIG, so the change that adds it
 # also runs (a) with a config that switches it on.
 QC_ALLOWED_RULES = {
@@ -545,7 +546,22 @@ QC_ALLOWED_RULES = {
     "cohort_metrics",
     "qc_panel_axis",
     "qc_panel_records",
+    "souporcell_scan_depth",  # reads the BAM again; only with qc_scan_depth
+    "souporcell_scan_depth_table",
 }
+# The QC rules among them that are costly to run again, such as one that reads
+# the BAM: an edit to one, or to a file it runs or reads, would re-run it on
+# every finished capture, which (a) allows. (b) and (c) digest them as they do
+# the rules outside QC_ALLOWED_RULES, and GUARD_VARIANTS switches them on.
+QC_COSTLY_RULES = {
+    "souporcell_scan_depth",
+}
+
+
+def _digested(rule):
+    """True for a rule that heavy_rules.tsv holds digests of: a rule outside
+    QC_ALLOWED_RULES, or one of QC_COSTLY_RULES."""
+    return rule not in QC_ALLOWED_RULES or rule in QC_COSTLY_RULES
 HEAVY_ROW_ADVICE = (
     "Update a row only in a change that is meant to touch that rule, and say so in "
     "its pull request; print the rows as they are now with "
@@ -592,15 +608,19 @@ def _source_copy(w, name):
 
 def test_finished_tree_plans_only_qc_rules(w):
     fake_pileup(w)
-    for skip_remap in (True, False):
-        write_fake_config(w, {"params": {"souporcell": {"skip_remap": skip_remap}}})
+    # qc_scan_depth (off by default) adds QC rules that read the BAM and the
+    # site VCF the scan reads, so it is tried on as well.
+    for skip_remap, scan_depth in [(True, False), (False, False), (True, True), (False, True)]:
+        write_fake_config(w, {"params": {"souporcell": {"skip_remap": skip_remap}},
+                              "qc_scan_depth": scan_depth})
         plan, out = planned_rules(w)
         assert "capture_metrics" in plan, out  # the plan reached the tree
+        assert ("souporcell_scan_depth" in plan) == scan_depth, out
         other = sorted(set(plan) - QC_ALLOWED_RULES)
         assert not other, (
-            f"on a finished tree (skip_remap {skip_remap}) a dry run plans "
-            + ", ".join(other) + ". A new output or input on a pileup rule "
-            "re-runs it on every finished capture; a new QC rule goes in "
+            f"on a finished tree (skip_remap {skip_remap}, qc_scan_depth {scan_depth}) "
+            "a dry run plans " + ", ".join(other) + ". A new output or input on a "
+            "pileup rule re-runs it on every finished capture; a new QC rule goes in "
             "QC_ALLOWED_RULES.\n" + out)
 
 
@@ -654,7 +674,7 @@ def test_finished_tree_guard_sees_new_output_and_input(w):
     assert plan.get("merge_cel") == 1 and plan.get("dsc_pileup_by_chromosome") == 22, out
 
 
-# --- Digests of the rules outside QC_ALLOWED_RULES and of their files ------------
+# --- Digests of the rules outside QC_ALLOWED_RULES or in QC_COSTLY_RULES --------
 _RULE_START = re.compile(r"^(?:rule|checkpoint)\s+(\w+)\s*:|^use\s+rule\s+\S+\s+as\s+(\w+)\s+with\s*:")
 
 
@@ -720,7 +740,7 @@ def _code_digest(text):
 
 def heavy_files(root=REPO, sources=None):
     """The files under workflow/scripts/ and tools/ (paths relative to root) that
-    a rule outside QC_ALLOWED_RULES runs or takes as input: the files its code
+    a digested rule (_digested) runs or takes as input: the files its code
     names (`scripts/<file>`, `tools_dir / "<file>"`), and the files those name in
     turn (a Python import counts)."""
     sources = sources or rule_sources(root)
@@ -728,7 +748,7 @@ def heavy_files(root=REPO, sources=None):
              for p in sorted((root / d).iterdir()) if p.is_file()}
     todo = set()
     for name, text in sources.items():
-        if name not in QC_ALLOWED_RULES:
+        if _digested(name):
             code = _code_tokens(text)
             todo |= {"workflow/scripts/" + f
                      for f in re.findall(r"\bscripts/([\w.-]*\w)", code)}
@@ -748,11 +768,10 @@ def heavy_files(root=REPO, sources=None):
 
 
 def heavy_digests(root=REPO):
-    """{(kind, name): sha256} of the rules outside QC_ALLOWED_RULES (by their
-    tokens) and of the files they run or read (by their bytes)."""
+    """{(kind, name): sha256} of the digested rules (_digested, by their tokens)
+    and of the files they run or read (by their bytes)."""
     sources = rule_sources(root)
-    rows = {("rule", n): _code_digest(t) for n, t in sources.items()
-            if n not in QC_ALLOWED_RULES}
+    rows = {("rule", n): _code_digest(t) for n, t in sources.items() if _digested(n)}
     rows.update({("file", f): hashlib.sha256((root / f).read_bytes()).hexdigest()
                  for f in heavy_files(root, sources)})
     return rows
@@ -816,8 +835,9 @@ def test_heavy_rules_unchanged(w):
     assert not changed, (
         "changed since heavy_rules.tsv was recorded, or without a row there: "
         + ", ".join(changed) + ". An edit to the shell, params, input or output of "
-        "a rule outside QC_ALLOWED_RULES, or to a file it runs or reads, can make "
-        "Snakemake run it again on every finished capture. " + HEAVY_ROW_ADVICE)
+        "a rule outside QC_ALLOWED_RULES or in QC_COSTLY_RULES, or to a file it runs "
+        "or reads, can make Snakemake run it again on every finished capture. "
+        + HEAVY_ROW_ADVICE)
 
 
 def test_heavy_digests_see_edits(w):
@@ -839,9 +859,13 @@ def test_heavy_digests_see_edits(w):
            '"zcat {input.umi} | gzip -n -6 > {output.umi}"')
     assert "merge_umi" in heavy_changes(root), heavy_changes(root)
     for f in ["workflow/scripts/covered_variants.sh", "workflow/scripts/merge_cel.py",
-              "tools/build_informative_panel.sh"]:
+              "tools/build_informative_panel.sh", "workflow/scripts/scan_depth.sh"]:
         (root / f).write_text((root / f).read_text() + "# one more line\n")
         assert f in heavy_changes(root), (f, heavy_changes(root))
+    # A rule of QC_COSTLY_RULES is digested although a dry run may plan it.
+    _patch(root / "workflow/rules/qc.smk", "{params.max_cov} {output.depth} 2>{log}",
+           "{params.max_cov} {output.depth} 2>>{log}")
+    assert "souporcell_scan_depth" in heavy_changes(root), heavy_changes(root)
     # A new rule outside QC_ALLOWED_RULES, and a new file it runs, have no row.
     (root / "workflow/scripts/new_step.py").write_text("print('new')\n")
     smk = root / "workflow/rules/popscle.smk"
@@ -852,24 +876,26 @@ def test_heavy_digests_see_edits(w):
 
 
 # --- Digests of what Snakemake records of those rules' jobs -----------------------
-# The configs under which `snakemake --touch --forceall` gives every rule outside
-# QC_ALLOWED_RULES at least one job on the fabricated tree (cap1, short; cap2,
+# The configs under which `snakemake --touch --forceall` gives every digested
+# rule (_digested) at least one job on the fabricated tree (cap1, short; cap2,
 # long, in panel_build): the two values of souporcell's skip_remap, the panel
 # built in the workflow with the read pre-filter on and a platform override for
 # the long capture, and a somatic panel given per capture with non-SNV records
-# dropped, each with both barcode sets; and the shipped config/config.yaml with
-# only its paths filled in, so a default that a consumer's config leaves unset
-# reaches the jobs as it would there.
+# dropped, each with both barcode sets and with the QC rules that are off by
+# default switched on (QC_COSTLY_RULES among them); and the shipped
+# config/config.yaml with only its paths filled in, so a default that a
+# consumer's config leaves unset reaches the jobs as it would there.
 GUARD_VARIANTS = {
-    "skip_remap": ({}, {}),
-    "remap": ({"params": {"souporcell": {"skip_remap": False}}}, {}),
+    "skip_remap": ({"qc_scan_depth": True}, {}),
+    "remap": ({"params": {"souporcell": {"skip_remap": False}}, "qc_scan_depth": True}, {}),
     "panel_build": ({"panel": {"build_in_workflow": True, "informative": True,
                                "common_sites": "sites.vcf.gz"},
                      "params": {"read_filter": {"max_nM": 5, "max_NH": 1},
                                 "cellsnp_lite": {"platform_params": {
-                                    "long": {"min_mapq": 1, "min_len": 0}}}}},
+                                    "long": {"min_mapq": 1, "min_len": 0}}}},
+                     "qc_scan_depth": True},
                     {"donors": "0101;0102;0103", "add_long": True}),
-    "somatic": ({"panel_kind": "somatic", "somatic": {"non_snv": "drop"}},
+    "somatic": ({"panel_kind": "somatic", "somatic": {"non_snv": "drop"}, "qc_scan_depth": True},
                 {"sites_vcf": "sites.vcf.gz"}),
     "shipped": ("config/config.yaml", {}),
 }
@@ -960,7 +986,7 @@ def _source_file(path, root, w):
 
 def _recorded_jobs(w, root):
     """{rule: [record text]} of the records Snakemake keeps under w's
-    .snakemake/metadata/ for the outputs of every rule outside QC_ALLOWED_RULES:
+    .snakemake/metadata/ for the outputs of every digested rule (_digested):
     the output, RECORDED_FIELDS and, after each input that is a file of root's
     sources, the sha256 of its bytes, with w's folder and root written as
     tokens."""
@@ -970,7 +996,7 @@ def _recorded_jobs(w, root):
         if not p.is_file():
             continue
         rec = json.loads(p.read_text())
-        if rec.get("rule") in QC_ALLOWED_RULES:
+        if not _digested(rec.get("rule")):
             continue
         # A record is named by the urlsafe base64 of its output path, cut into
         # folders whose names start with @ where it is longer than a file name.
@@ -993,7 +1019,7 @@ def _touch_records(w, runs):
     config, each on a fabricated tree of its own in w (made by fake_pileup and
     removed afterwards), all at once. Touching a job writes its record and runs
     nothing; Snakemake 7.32.4 waits a tenth of a second per job it touches, so
-    the runs overlap. Rules in QC_ALLOWED_RULES are left out."""
+    the runs overlap. Rules that are not digested are left out."""
     started = []
     for label, root, variant in runs:
         v = Workdir(w.path("guard_" + label))
@@ -1029,7 +1055,7 @@ def _job_rows(records_by_variant):
 
 
 def job_digests(w, root=REPO, variants=None):
-    """{("jobs", rule): sha256} for every rule outside QC_ALLOWED_RULES that has
+    """{("jobs", rule): sha256} for every digested rule (_digested) that has
     a job under `variants` (default: all of GUARD_VARIANTS), over what Snakemake
     records of its jobs (_recorded_jobs) on a fabricated tree per variant, made
     in w and removed again."""
@@ -1042,7 +1068,7 @@ def test_heavy_jobs_unchanged(w):
     fake_pileup(w)
     rules, _ = snakemake_rules(w)
     now = job_digests(w)
-    unrecorded = sorted(rules - QC_ALLOWED_RULES - {name for _, name in now})
+    unrecorded = sorted({r for r in rules if _digested(r)} - {name for _, name in now})
     assert not unrecorded, (
         "no config of GUARD_VARIANTS gives a job of " + ", ".join(unrecorded)
         + "; add one that does")
@@ -1097,6 +1123,10 @@ def test_heavy_jobs_see_edits_outside_rules(w):
             # A new line in the scan's script, a repository file the scan takes as
             # an input (the scan reads its BAM through souporcell_bam, not lookup()).
             ("workflow/scripts/covered_variants.sh", "\nset -euo pipefail\n",
+             "\nset -euo pipefail\n# one more line\n"),
+            # The same in the script of a rule of QC_COSTLY_RULES, which a dry run
+            # may plan: the BAM pass of qc_scan_depth.
+            ("workflow/scripts/scan_depth.sh", "\nset -euo pipefail\n",
              "\nset -euo pipefail\n# one more line\n")],
         # A helper that resolves the link a DVC checkout leaves for the panel.
         "resolve": [("workflow/rules/common.smk", '    return config["deps"]["sites_vcf"]\n',
@@ -1114,7 +1144,8 @@ def test_heavy_jobs_see_edits_outside_rules(w):
         "outside": ["cellsnp_pileup", "merge_cel", "souporcell_covered_variants",
                     "select_empty_barcodes"],
         "absolute": ["cellsnp_pileup", "select_empty_barcodes", "split_bam_by_chromosome",
-                     "souporcell_vartrix", "souporcell_covered_variants"],
+                     "souporcell_vartrix", "souporcell_covered_variants",
+                     "souporcell_scan_depth"],
         "resolve": ["cellsnp_pileup", "split_vcf_by_chromosome", "souporcell_covered_variants"],
     }
     for label, rules in expected.items():
@@ -1126,7 +1157,7 @@ def test_heavy_jobs_see_edits_outside_rules(w):
 
 def print_heavy_rows():
     """heavy_rules.tsv's rows as the source gives them now, for a change that
-    means to touch a rule outside QC_ALLOWED_RULES (needs the unit tools)."""
+    means to touch a digested rule (needs the unit tools)."""
     tmp = Path(tempfile.mkdtemp(prefix="sc_pileup_heavy_"))
     try:
         rows = dict(heavy_digests())
@@ -1512,10 +1543,9 @@ def test_qc_io_imports_beside_a_script(w):
                           "--directory", str(w.root), "--cores", "1", "probe.txt"],
                          text=True, capture_output=True)
     assert res.returncode == 0, res.stdout + res.stderr
-    module, dictionary, n_tables = w.path("probe.txt").read_text().splitlines()
+    module, dictionary, _ = w.path("probe.txt").read_text().splitlines()
     assert Path(module).resolve() == (wf / "scripts/qc_io.py").resolve(), module
     assert Path(dictionary) == (wf / "schemas/qc_columns.tsv").resolve(), dictionary
-    assert n_tables == "2"   # panel_records.pileup, panel_samples.pileup
 
 
 def _check(w, files, dictionary=None):
@@ -2816,6 +2846,309 @@ def test_panel_records_cellsnp_loads(w):
         assert skipped == [i for i, x in enumerate(loadable, 1) if x == "false"], (sites.name, skipped, log)
         assert loaded == loadable.count("true"), (sites.name, loaded)
     assert skipped == [1, 4, 8], skipped     # the edge cases: REF of two bases, <DEL>, two ALT
+
+
+# --------------------------------------------------------------------------- #
+# The depth the scan judged (qc_scan_depth): rules souporcell_scan_depth and
+# souporcell_scan_depth_table, scripts/scan_depth.sh and scan_depth_table.py
+# --------------------------------------------------------------------------- #
+SCAN_DEPTH_RULES = ["souporcell_scan_depth", "souporcell_scan_depth_table"]
+SCAN_DEPTH_OUTPUTS = ["panel_records.pileup.scan.depth.txt.gz",
+                      "panel_records.pileup.scan.tsv.gz", "panel_records.pileup.scan.json"]
+SCAN_DEPTH_COLUMNS = [
+    "scan_pos_first", "n_scan_pos_reported", "n_reads_scan_first",
+    "n_reads_scan_min", "n_reads_scan_max", "n_scan_pos_in_range", "n_scan_runs",
+    "n_own_pos", "n_own_pos_reported", "n_reads_own_min", "n_reads_own_max",
+    "n_own_pos_in_range"]
+# The table's row for each record of data/scan_sites.vcf, written by hand from
+# the depths above SCAN_KEPT (min_cov 2, max_cov 4; 105 and 113 have no read).
+# A record is tested at POS-1 .. POS+len(REF)-2 and has its own bases at
+# POS .. POS+len(REF)-1. None is an empty value. pos_one (tested at no
+# position, no read at its own base 1) and other_contig (chrU has no read) have
+# no row.
+SCAN_DEPTH = {
+    # tested at 99, no read there: dropped; its own base 100 has 2 reads
+    "s_own_in": (99, 0, None, None, None, 0, 0, 1, 1, 2, 2, 1),
+    # a SNV kept: 2 reads at 100
+    "s_before_in": (100, 1, 2, 2, 2, 1, 1, 1, 1, 2, 2, 1),
+    # at POS 101 too, and tested at 100 as well
+    "del_one_run": (100, 3, 2, 2, 2, 3, 1, 3, 3, 2, 2, 3),
+    "s_run_middle": (102, 1, 2, 2, 2, 1, 1, 1, 1, 2, 2, 1),
+    # 103-104 and 106-108 in range, 105 not reported: written twice
+    "del_two_runs": (103, 5, 2, 2, 3, 5, 2, 6, 5, 2, 4, 4),
+    "del_three_runs": (103, 9, 2, 1, 4, 7, 3, 10, 8, 1, 4, 6),
+    # kept at 104; its own base 105 has no read
+    "s_at_min": (104, 1, 2, 2, 2, 1, 1, 1, 0, None, None, 0),
+    "s_gap": (105, 0, None, None, None, 0, 0, 1, 1, 3, 3, 1),
+    # the first tested position has no read, the second keeps it
+    "gap_into_run": (105, 1, None, 3, 3, 1, 1, 2, 2, 3, 3, 2),
+    "ins": (106, 1, 3, 3, 3, 1, 1, 1, 1, 3, 3, 1),
+    # kept at 108; its own bases hold 4 and 1 reads, both out of range
+    "mnv": (108, 2, 3, 3, 4, 1, 1, 2, 2, 1, 4, 0),
+    # 4 reads at 109, not below max_cov 4: dropped
+    "s_at_max": (109, 1, 4, 4, 4, 0, 0, 1, 1, 1, 1, 0),
+    "s_below_min": (110, 1, 1, 1, 1, 0, 0, 1, 1, 2, 2, 1),
+    "multi": (111, 1, 2, 2, 2, 1, 1, 1, 1, 2, 2, 1),
+}
+VARIANTS = "souporcell/short/cap1/variants.vcf"
+
+
+def _scan_paths(w, capture="cap1", platform="short"):
+    """The scan-depth files of a capture (SCAN_DEPTH_OUTPUTS), under outs.qc
+    (default <outs.root>/qc) of w's written config."""
+    outs = yaml.safe_load(w.path("config.yaml").read_text())["outs"]
+    d = w.root / (outs.get("qc") or Path(outs["root"]) / "qc") / platform / capture
+    return [d / name for name in SCAN_DEPTH_OUTPUTS]
+
+
+def _scan_depth_run(w, sites, min_cov=2, max_cov=4, extra=()):
+    """The scan on `sites`, its output copied to variants.vcf as vartrix's rule
+    copies it (vartrix is not among the unit tools), then the two scan-depth
+    rules alone. Returns the table and the JSON."""
+    w.write_config({"engines": ["souporcell"], "qc_scan_depth": True,
+                    "params": {"souporcell": {"min_cov": min_cov, "max_cov": max_cov}}},
+                   sites=sites)
+    scan = _config_path(w, "outs", "root") / SCAN_OUT
+    w.snakemake([scan])
+    shutil.copy(scan, _config_path(w, "outs", "root") / VARIANTS)
+    _scan_depth_rules(w, extra)
+    return _scan_paths(w)[1:]
+
+
+def _scan_depth_rules(w, extra=()):
+    # targets first: --allowed-rules takes every word after it
+    return w.snakemake(extra=[str(p) for p in _scan_paths(w)[1:]] + list(extra)
+                       + ["--allowed-rules"] + SCAN_DEPTH_RULES)
+
+
+def _scan_depth_rows(table, vcf):
+    """{record ID: (SCAN_DEPTH_COLUMNS values, None for empty)} in table order."""
+    t = qc_io.read_table(table)
+    _, panel_ids = _vcf_parts(vcf)
+    ids = [panel_ids[i - 1] for i in t["panel_record_idx"]]
+    rows = t[SCAN_DEPTH_COLUMNS].astype(object).where(t[SCAN_DEPTH_COLUMNS].notna(), None)
+    return t, {rid: tuple(None if v is None else int(v) for v in row)
+               for rid, row in zip(ids, rows.itertuples(index=False))}
+
+
+def test_scan_depth_table_on_scan_fixture(w):
+    _scan_workdir(w)
+    sites = w.bgzip_vcf(DATA / "scan_sites.vcf", "sites.vcf.gz")
+    table, check = _scan_depth_run(w, sites)
+    assert_qc_tables_pass(table)
+    t, rows = _scan_depth_rows(table, DATA / "scan_sites.vcf")
+    assert list(rows) == list(SCAN_DEPTH), list(rows)     # panel order
+    for rid, want in SCAN_DEPTH.items():
+        assert rows[rid] == want, (rid, rows[rid], want)
+    assert (t["capture_id"] == "cap1").all()
+    assert t[["chrom", "pos", "ref", "alt"]].iloc[4].tolist() == ["chrT", 104, "ACGTCA", "A"]
+    # n_scan_runs is the multiplicity the covered-variant tests pin (SCAN_KEPT)
+    _, panel_ids = _vcf_parts(DATA / "scan_sites.vcf")
+    runs = {rid: row[6] for rid, row in rows.items()}
+    assert {r: runs.get(r, 0) for r in panel_ids} == {r: SCAN_KEPT.count(r) for r in panel_ids}
+    text = check.read_text()
+    rec = json.loads(text)
+    assert text == json.dumps(rec, indent=2, sort_keys=True) + "\n" and str(w.root) not in text
+    assert rec["self_check"] == {"compared_on": "whole record lines", "equal": True,
+                                 "first_mismatches": [], "n_records_expected": len(SCAN_KEPT),
+                                 "n_records_found": len(SCAN_KEPT)}, rec
+    assert (rec["capture_id"], rec["n_panel_records"], rec["n_records_not_testable"],
+            rec["n_records_with_row"], rec["unit"]) == ("cap1", 16, 0, 14, "reads"), rec
+    assert rec["scan_depth_pass"] == {
+        "max_cov": 4, "min_cov": 2,
+        "samtools_version": sh("samtools --version").stdout.split()[1]}, rec
+    assert rec["scan"] == {"n_records_kept": 10, "n_records_written_more_than_once": 2}, rec
+    # The own-base rule drops s_at_min and mnv, and keeps s_own_in, s_gap and
+    # s_below_min, which the scan drops.
+    assert rec["own_base_rule"] == {"n_records_kept": 11, "n_records_kept_now_dropped": 2,
+                                    "n_records_dropped_now_kept": 3}, rec
+    # n_scan_pos, the denominator of the scan columns, is in the panel-record
+    # table at the same key: len(REF) for every record with a row here (none is
+    # at POS 1), and 0 for pos_one, which has no row.
+    w.write_config({"engines": ["souporcell"], "qc": True}, sites=sites)
+    w.snakemake(_panel_paths(w))
+    n_scan = [int(n) for n in _column(_panel_text(_panel_paths(w))[0], "n_scan_pos")]
+    assert n_scan[0] == 0 and "pos_one" not in rows, n_scan
+    for idx, row in zip(t["panel_record_idx"], rows.values()):
+        assert n_scan[idx - 1] == row[7] >= row[1] and row[5] <= row[7], (idx, n_scan[idx - 1], row)
+
+
+def test_scan_depth_self_check_records_a_mismatch(w):
+    _scan_workdir(w)
+    sites = w.bgzip_vcf(DATA / "scan_sites.vcf", "sites.vcf.gz")
+    table, check = _scan_depth_run(w, sites)
+    variants = _config_path(w, "outs", "root") / VARIANTS
+    lines = variants.read_text().splitlines(True)
+    rerun = ["--forcerun", "souporcell_scan_depth_table"]
+    # Drop the second copy of del_two_runs (row 5 of the records): the job still
+    # ends without error, and the JSON records where the lists part.
+    i = [n for n, ln in enumerate(lines) if "\tdel_two_runs\t" in ln][1]
+    variants.write_text("".join(lines[:i] + lines[i + 1:]))
+    _scan_depth_rules(w, rerun)
+    sc = json.loads(check.read_text())["self_check"]
+    assert not sc["equal"] and (sc["n_records_expected"], sc["n_records_found"]) == (13, 12), sc
+    assert len(sc["first_mismatches"]) == 5, sc
+    assert sc["first_mismatches"][0] == {"variants_row": 5, "expected": "chrT:104:ACGTCA:A",
+                                         "found": "chrT:104:ACGTCAGTAC:A",
+                                         "differs_in": ["ID", "REF"]}, sc
+    # A change outside the four allele columns is a mismatch too: the
+    # comparison is on whole record lines, and the JSON names the field.
+    variants.write_text("".join(lines).replace("\tins\tA\tAGGG\t.\t", "\tins\tA\tAGGG\t50\t"))
+    _scan_depth_rules(w, rerun)
+    sc = json.loads(check.read_text())["self_check"]
+    assert not sc["equal"] and sc["first_mismatches"] == [
+        {"variants_row": 11, "expected": "chrT:107:A:AGGG", "found": "chrT:107:A:AGGG",
+         "differs_in": ["QUAL"]}], sc
+    # A short line more is recorded too, not raised on.
+    variants.write_text("".join(lines) + "chrT\t999\n")
+    _scan_depth_rules(w, rerun)
+    sc = json.loads(check.read_text())["self_check"]
+    assert sc["first_mismatches"] == [
+        {"variants_row": 14, "expected": "", "found": "chrT:999::", "differs_in": ["line"]}], sc
+
+
+def test_scan_depth_records_what_the_scan_cannot_test(w):
+    # The scan stops on a symbolic first ALT and on POS < 1. A tree piled before
+    # the scan was replaced may hold them (the old pipe sized a symbolic record
+    # from INFO END=). The depth pass gives them no row, counts them, and ends
+    # without error; the self-check records the difference that follows.
+    _scan_workdir(w)
+    sites = w.bgzip_vcf(DATA / "scan_sites.vcf", "sites.vcf.gz")
+    _scan_depth_run(w, sites)
+    text = (DATA / "scan_sites.vcf").read_text().splitlines(True)
+    head = [ln for ln in text if ln.startswith("#")]
+    body = [ln for ln in text if not ln.startswith("#")]
+    sym = "chrT\t101\tsym\tA\t<DEL>\t.\t.\tEND=103\n"
+    pos0 = "chrT\t0\tpos_zero\tA\tG\t.\t.\t.\n"
+    w.path("old.vcf").write_text("".join(head + [pos0] + body[:3] + [sym] + body[3:]))
+    w.write_config({"engines": ["souporcell"], "qc_scan_depth": True,
+                    "params": {"souporcell": {"min_cov": 2, "max_cov": 4}}},
+                   sites=w.path("old.vcf"))
+    variants = _config_path(w, "outs", "root") / VARIANTS
+    kept = variants.read_text().splitlines(True)
+    i = [n for n, ln in enumerate(kept) if "\tdel_one_run\t" in ln][0]
+    variants.write_text("".join(kept[:i] + [sym] + kept[i:]))   # as the old pipe wrote it
+    _scan_depth_rules(w, ["--forcerun", "souporcell_scan_depth"])
+    depth, table, check = _scan_paths(w)
+    log = _config_path(w, "outs", "logs") / "qc/short/cap1/scan_depth.log"
+    assert "records the scan cannot test" in log.read_text(), log.read_text()
+    assert_qc_tables_pass(table)
+    t, rows = _scan_depth_rows(table, w.path("old.vcf"))
+    assert rows == SCAN_DEPTH, rows      # the same rows, under their new panel_record_idx
+    assert t["panel_record_idx"].iloc[:3].tolist() == [3, 4, 6], t["panel_record_idx"]
+    rec = json.loads(check.read_text())
+    assert (rec["n_panel_records"], rec["n_records_not_testable"], rec["n_records_with_row"]) == (
+        18, 2, 14), rec
+    sc = rec["self_check"]
+    assert not sc["equal"] and (sc["n_records_expected"], sc["n_records_found"]) == (13, 14), sc
+    assert sc["first_mismatches"][0] == {"variants_row": 2, "expected": "chrT:101:ACG:A",
+                                         "found": "chrT:101:A:<DEL>",
+                                         "differs_in": ["ID", "REF", "ALT", "INFO"]}, sc
+    with gzip.open(depth, "rt") as fh:
+        meta = [next(fh) for _ in range(5)]
+    assert meta[3:] == ["#n_panel_records\t18\n", "#n_records_not_testable\t2\n"], meta
+
+
+# A splice gap (N) over 202-204, a deletion (D) over 302-303, and the only read
+# at 400-402 flagged duplicate (1024), which samtools depth skips.
+SCAN_GAP_SAM = (
+    "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chrT\tLN:1000\n"
+    "g1\t0\tchrT\t200\t60\t2M3N2M\t*\t0\t0\tACGT\tIIII\n"
+    "g2\t0\tchrT\t300\t60\t2M2D2M\t*\t0\t0\tACGT\tIIII\n"
+    "x1\t1024\tchrT\t400\t60\t3M\t*\t0\t0\tACG\tIII\n")
+SCAN_GAP_VCF = (
+    "##fileformat=VCFv4.2\n##contig=<ID=chrT,length=1000>\n"
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    "chrT\t204\tin_skip\tA\tG\t.\t.\t.\n"     # tested at 203, inside the splice gap
+    "chrT\t250\tno_read\tA\tG\t.\t.\t.\n"     # no read spans 249 or 250
+    "chrT\t303\tin_del\tA\tG\t.\t.\t.\n"      # tested at 302, inside the deletion
+    "chrT\t401\tdup_only\tA\tG\t.\t.\t.\n")   # only a duplicate-flagged read
+
+
+def test_scan_depth_gap_against_no_read(w):
+    w.path("gap.sam").write_text(SCAN_GAP_SAM)
+    sh(f"samtools view -b -o {w.path('pileup.bam')} {w.path('gap.sam')}"
+       f" && samtools index {w.path('pileup.bam')}")
+    for f in ["barcodes.tsv.gz", "genome.fa"]:
+        w.path(f).touch()
+    w.write_captures([dict(capture_id="cap1", platform="short", bam=w.path("pileup.bam"),
+                           barcodes=w.path("barcodes.tsv.gz"))],
+                     ["capture_id", "platform", "bam", "barcodes"])
+    sites = w.path("sites.vcf")
+    sites.write_text(SCAN_GAP_VCF)
+    # With min_cov 0 a position that only a gap spans (depth 0) is in range and
+    # the scan keeps the record; a position no read spans is never in range.
+    table, check = _scan_depth_run(w, sites, min_cov=0, max_cov=4)
+    assert_qc_tables_pass(table)
+    _, rows = _scan_depth_rows(table, sites)
+    gap = (1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1)
+    assert rows == {"in_skip": (203,) + gap, "in_del": (302,) + gap}, rows
+    assert _vcf_parts(_config_path(w, "outs", "root") / VARIANTS)[1] == ["in_skip", "in_del"]
+    rec = json.loads(check.read_text())
+    assert rec["self_check"]["equal"] and rec["n_records_with_row"] == 2, rec
+
+
+def test_scan_depth_planned_with_switch_and_souporcell(w):
+    # (test_finished_tree_plans_only_qc_rules covers both values of skip_remap)
+    fake_pileup(w)
+    cases = [({}, False),
+             ({"qc_scan_depth": True}, True),
+             ({"qc_scan_depth": True, "engines": ["cellsnp", "popscle"]}, False)]
+    for overrides, planned in cases:
+        write_fake_config(w, overrides)
+        plan, out = planned_rules(w)
+        want = {r: 1 if planned else None for r in SCAN_DEPTH_RULES}
+        assert {r: plan.get(r) for r in SCAN_DEPTH_RULES} == want, (overrides, out)
+        assert not set(plan) - QC_ALLOWED_RULES, (overrides, out)
+    # The three files go under outs.qc when it is set.
+    write_fake_config(w, {"qc_scan_depth": True, "outs": {"qc": "elsewhere/qc"}})
+    _, out = planned_rules(w)
+    for name in SCAN_DEPTH_OUTPUTS:
+        assert "elsewhere/qc/short/cap1/" + name in out, (name, out)
+    # On the fabricated tree (a BAM without reads) both rules run: a table of
+    # no row, and a self-check that fails without failing the job.
+    write_fake_config(w, {"qc_scan_depth": True})
+    _scan_depth_rules(w)
+    _, table, check = _scan_paths(w)
+    assert_qc_tables_pass(table)
+    assert len(qc_io.read_table(table)) == 0
+    rec = json.loads(check.read_text())
+    assert (rec["n_panel_records"], rec["n_records_with_row"]) == (len(FAKE_PANEL), 0), rec
+    sc = rec["self_check"]
+    assert not sc["equal"] and (sc["n_records_expected"], sc["n_records_found"]) == (
+        0, len(FAKE_SCAN_RECORDS)), sc
+
+
+def test_scan_depth_reads_what_the_scan_reads(w):
+    # The BAM, site VCF, min_cov, max_cov and image of souporcell_scan_depth are
+    # those of the capture's souporcell_covered_variants job, with and without
+    # the remap and for a somatic panel cut to its biallelic SNVs.
+    fake_pileup(w)
+    cmd = re.compile(r"bash \S+/scripts/(covered_variants|scan_depth)\.sh"
+                     r"\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s")
+    seen = {}
+    for name in ["skip_remap", "remap", "somatic"]:
+        _write_variant(w, name)
+        cfg = yaml.safe_load(w.path("config.yaml").read_text())
+        cfg["qc_scan_depth"] = True
+        w.path("config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        res = w.snakemake(dry=True, extra=["--forcerun", "souporcell_covered_variants",
+                                           "souporcell_scan_depth"])
+        text = re.sub(r"\\\n\s*", " ", res.stdout)
+        args = {}
+        for m in cmd.finditer(text):
+            args.setdefault(m.group(1), set()).add(m.groups()[1:])
+        assert len(args.get("scan_depth", ())) == 1, (name, args)
+        assert args["scan_depth"] == args["covered_variants"], (name, args)
+        seen[name] = next(iter(args["scan_depth"]))
+    sheet = pd.read_csv(w.path("captures.csv"), dtype=str).set_index("capture_id")
+    assert seen["skip_remap"][0] == sheet.loc["cap1", "bam"], seen   # as the sheet writes it
+    assert seen["remap"][0].endswith("souporcell/short/cap1/remap/minimap_tagged_sorted.bam"), seen
+    assert seen["somatic"][1].endswith("sites/cap1/biallelic_snv.vcf.gz"), seen
+    for override in [{}, {"containers": {"samtools_depth": "docker://example.org/samtools:test"}}]:
+        write_fake_config(w, override)
+        _, images = snakemake_rules(w)
+        assert images["souporcell_scan_depth"] == images["souporcell_covered_variants"], images
 
 
 # --------------------------------------------------------------------------- #

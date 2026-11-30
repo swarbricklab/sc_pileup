@@ -90,6 +90,15 @@ QC_PANEL_OUTPUTS = [
     "panel.pileup.json",
 ]
 
+# The scan-depth files each capture the souporcell engine runs on gets under
+# qc_scan_depth: true (rules/qc.smk, souporcell_scan_depth_table). Off unless set,
+# since the rule before it reads the capture's BAM again.
+qc_scan_depth = bool(config.get("qc_scan_depth", False))
+QC_SCAN_OUTPUTS = [
+    "panel_records.pileup.scan.tsv.gz",
+    "panel_records.pileup.scan.json",
+]
+
 # The FASTA for the panel's REF check (qc_panel_axis): ref.souporcell.genome_fasta,
 # the module's one reference key, when it and its .fai exist. Otherwise the check
 # is recorded as not run, and nothing else changes. Snakemake 7.32 rewrites an
@@ -222,6 +231,8 @@ def pileup_targets():
         if "souporcell" in engines and plat in _souporcell_platforms:
             targets.append(str(out_dir / "souporcell" / plat / capture_id / "ref.mtx"))
             targets.append(str(out_dir / "souporcell" / plat / capture_id / "alt.mtx"))
+            if qc_scan_depth:
+                targets += [qc_path(plat, capture_id, n) for n in QC_SCAN_OUTPUTS]
     # Additive QC summary (goal-1: reads the outputs above, changes nothing).
     if config.get("qc", True):
         targets.append(str(out_dir / "qc/cohort_metrics.csv"))
