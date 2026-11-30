@@ -61,8 +61,10 @@ defaults to `<outs.root>/qc`), tab-separated, with every column declared in
 [`docs/qc_tables.md`](docs/qc_tables.md) gives their layout and format, the
 shared code that writes them and the checks that guard them. Rule
 `collect_pileup_tables` reads each capture's matrices once and writes
-`matrices.pileup.tsv`: whether each engine file agrees with its own size line,
-with the engine's site and barcode files and with its sibling files.
+`matrices.pileup.tsv`, whether each engine file agrees with its own size line,
+with the engine's site and barcode files and with its sibling files, and
+`cells.pileup.tsv.gz`, the sites and molecules each barcode holds by allele in
+each engine.
 
 The panel tables describe the site VCF each capture piles at, read from that VCF
 alone: one row per record (`panel_records.pileup.tsv.gz`) and one per VCF sample

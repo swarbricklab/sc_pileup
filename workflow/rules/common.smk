@@ -131,14 +131,14 @@ def qc_ref_fai(wildcards):
 # The tables collect_pileup_tables (rules/qc.smk) writes for each capture under
 # qc: true, from one pass over its engines' matrices, for each barcode set that
 # ran (qc_path(): the empties set's in the empties/ subfolder).
-QC_PILEUP_TABLES = ["matrices.pileup.tsv"]
+QC_PILEUP_TABLES = ["matrices.pileup.tsv", "cells.pileup.tsv.gz"]
 
 
 def pileup_table_outputs(platform, capture_id):
     """{output name: path} of collect_pileup_tables for one capture: the unit of
-    each table (`matrices`), with `empties_` in front for the empties set. Rules
-    pass the wildcards ("{platform}", "{capture_id}") and pileup_targets() the
-    values, so both build the paths one way."""
+    each table (`matrices`, `cells`), with `empties_` in front for the empties
+    set. Rules pass the wildcards ("{platform}", "{capture_id}") and
+    pileup_targets() the values, so both build the paths one way."""
     out = {}
     for name in QC_PILEUP_TABLES:
         unit = name.split(".")[0]

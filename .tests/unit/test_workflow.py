@@ -1763,7 +1763,7 @@ def test_outs_qc_default_and_override(w):
 
     default, plan, jobs = qc_dir_and_jobs({"qc": True})
     assert default == str(w.out / "qc"), default
-    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv"]:
+    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv", "cells.pileup.tsv.gz"]:
         assert str(w.out / "qc/short/cap1" / f) in plan, (f, plan)
     elsewhere = w.path("elsewhere/qc")
     custom, custom_plan, custom_jobs = qc_dir_and_jobs(
@@ -1775,7 +1775,7 @@ def test_outs_qc_default_and_override(w):
     assert custom_jobs == jobs, (custom_jobs, jobs)
     assert set(jobs) >= {"capture_metrics", "cohort_metrics", "qc_panel_axis", "qc_panel_records",
                          "collect_pileup_tables"}
-    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv"]:
+    for f in ["panel_records.pileup.tsv.gz", "matrices.pileup.tsv", "cells.pileup.tsv.gz"]:
         moved_path, default_path = elsewhere / "short/cap1" / f, w.out / "qc/short/cap1" / f
         assert str(moved_path) in custom_plan and str(default_path) not in custom_plan, f
     for f in ["cohort_metrics.csv", "short/cap1.metrics.csv"]:
@@ -1789,7 +1789,7 @@ def test_outs_qc_default_and_override(w):
 # The pileup tables (rule collect_pileup_tables, scripts/collect_pileup_tables.py),
 # read from fake_pileup's matrices
 # --------------------------------------------------------------------------- #
-PILEUP_TABLE_FILES = {"matrices": "matrices.pileup.tsv"}
+PILEUP_TABLE_FILES = {"matrices": "matrices.pileup.tsv", "cells": "cells.pileup.tsv.gz"}
 # The columns of matrices.pileup.tsv after its key and status, in this order.
 MATRIX_CHECKS = [
     "n_rows_header", "n_cols_header", "n_entries_header", "n_entries_lines",
@@ -1981,6 +1981,78 @@ def test_pileup_tables_record_departures(w):
     }, got
     log = (w.logs / "qc/short/cap1/pileup_tables.log").read_text()
     assert "cellsnp DP could not be read" in log, log
+    # A matrix that cannot be read leaves the engine's barcodes with empty counts.
+    cells = tables[("empties", "cells")]
+    assert list(cells["counts_status"]) == ["unreadable"] * 3, cells
+    assert list(cells["cellsnp_col"]) == [1, 2, 3] and cells["n_sites_entry"].isna().all()
+
+
+# The columns of cells.pileup.tsv.gz after its key and status, in this order.
+CELL_COUNTS = ["cellsnp_col", "vartrix_col", "n_sites_entry", "n_sites_ref", "n_sites_alt",
+               "n_sites_both", "n_sites_either", "n_sites_other_only", "n_umi_ref", "n_umi_alt",
+               "n_umi_other", "n_zero_lines"]
+# fake_pileup's barcodes, counted by hand from FAKE_UMIS over each engine's records
+# (FAKE_CELLSNP_RECORDS, FAKE_SCAN_RECORDS). Example, AAAA-1 in cellsnp: REF at
+# records 1, 7 and 8 (1, 2 and 1 molecules), ALT at 2 and 8, other bases only at 3
+# and 11, so 6 sites with an entry, 4 with REF or ALT and 1 with both. In
+# souporcell it also has the zero lines of record 3 and of the deletion's two rows.
+FAKE_CELL_COUNTS = {
+    ("cellsnp", "AAAA-1"): (1, _, 6, 3, 2, 1, 4, 2, 4, 2, 2, _),
+    ("cellsnp", "CCCC-1"): (2, _, 4, 2, 2, 0, 4, 0, 2, 3, 0, _),
+    ("cellsnp", "GGGG-1"): (3, _, 3, 2, 2, 1, 3, 0, 2, 2, 0, _),
+    ("cellsnp", "TTTT-1"): (4, _, 5, 1, 3, 0, 4, 1, 1, 3, 1, _),
+    ("souporcell", "AAAA-1"): (_, 2, 7, 3, 2, 1, 4, _, 4, 2, _, 3),
+    ("souporcell", "CCCC-1"): (_, 1, 6, 4, 2, 0, 6, _, 4, 3, _, 0),
+    ("souporcell", "GGGG-1"): (_, 4, 3, 2, 2, 1, 3, _, 2, 2, _, 0),
+    ("souporcell", "TTTT-1"): (_, 3, 4, 0, 3, 0, 3, _, 0, 3, _, 1),
+}
+FAKE_EMPTY_CELL_COUNTS = {  # one molecule each: REF, other, ALT
+    ("cellsnp", "ACAC-1"): (1, _, 1, 1, 0, 0, 1, 0, 1, 0, 0, _),
+    ("cellsnp", "ATAT-1"): (2, _, 1, 0, 0, 0, 0, 1, 0, 0, 1, _),
+    ("cellsnp", "CACA-1"): (3, _, 1, 0, 1, 0, 1, 0, 0, 1, 0, _),
+}
+
+
+def test_pileup_tables_cells(w):
+    fake_pileup(w)
+    tables = _run_pileup_tables(w)
+    cells = tables[("cells", "cells")]
+    got = _rows_by(cells, ["pileup_engine", "barcode"], CELL_COUNTS)
+    assert got == {k: (None, v) for k, v in FAKE_CELL_COUNTS.items()}, got
+    assert set(cells["counts_status"]) == {"counted"}
+    got = _rows_by(tables[("empties", "cells")], ["pileup_engine", "barcode"], CELL_COUNTS)
+    assert got == {k: (None, v) for k, v in FAKE_EMPTY_CELL_COUNTS.items()}, got
+    # Every entry holds a REF or ALT molecule, other bases only (cellsnp) or a zero
+    # line (souporcell), and the molecules add up to each matrix's total.
+    c = cells.set_index("pileup_engine")
+    rest = c["n_sites_other_only"].fillna(0) + c["n_zero_lines"].fillna(0)
+    assert (c["n_sites_entry"] == c["n_sites_either"] + rest).all()
+    assert (c["n_sites_either"] == c["n_sites_ref"] + c["n_sites_alt"] - c["n_sites_both"]).all()
+    m = tables[("cells", "matrices")].set_index(["pileup_engine", "matrix"])
+    for engine, alt in [("cellsnp", "AD"), ("souporcell", "alt")]:
+        assert c.loc[engine, "n_umi_alt"].sum() == 10
+        assert (c.loc[engine, "n_sites_entry"] > 0).sum() == m.loc[(engine, alt), "n_cols_axis"]
+
+
+def test_pileup_tables_cells_axis(w):
+    # A barcode with no entry is a row of zeros; a barcode written twice is one
+    # row at its first column with the counts of both columns.
+    dirs = fake_pileup(w)
+    so, cs = dirs["souporcell"], dirs["cellsnp"]
+    _rewrite(so / "barcodes.tsv", FAKE_CELLS + ["ZZZZ-1"])
+    _rewrite(cs / "cellSNP.samples.tsv", sorted(FAKE_CELLS) + ["AAAA-1"])
+    oth = (cs / "cellSNP.tag.OTH.mtx").read_text().splitlines()
+    _rewrite(cs / "cellSNP.tag.OTH.mtx", oth[:2] + ["10\t5\t4"] + oth[3:] + ["1\t5\t1"])
+    tables = _run_pileup_tables(w, sets=("cells",))
+    got = _rows_by(tables[("cells", "cells")], ["pileup_engine", "barcode"], CELL_COUNTS)
+    want = {k: (None, v) for k, v in FAKE_CELL_COUNTS.items()}
+    want[("souporcell", "ZZZZ-1")] = (None, (_, 5, 0, 0, 0, 0, 0, _, 0, 0, _, 0))
+    # AAAA-1's second column holds other bases only at record 1.
+    want[("cellsnp", "AAAA-1")] = (None, (1, _, 7, 3, 2, 1, 4, 3, 4, 2, 3, _))
+    assert got == want, got
+    m = tables[("cells", "matrices")].set_index(["pileup_engine", "matrix"])
+    assert m.loc[("cellsnp", "DP"), "n_cols_axis_repeated"] == 1
+    assert m.loc[("souporcell", "ref"), "n_cols_axis"] == 5
 
 
 def test_pileup_tables_record_more_departures(w):
@@ -2040,6 +2112,11 @@ def test_pileup_tables_record_more_departures(w):
     assert _first_lines_by(m) == first, _first_lines_by(m)
     log = (w.logs / "qc/short/cap1/pileup_tables.log").read_text()
     assert "souporcell alt could not be read" in log, log
+    # vartrix's barcodes keep their rows, with empty counts.
+    c = tables[("cells", "cells")]
+    so_cells = c[c.pileup_engine == "souporcell"]
+    assert sorted(so_cells["barcode"]) == sorted(FAKE_CELLS) and set(so_cells["counts_status"]) == {
+        "unreadable"} and so_cells["n_sites_entry"].isna().all(), so_cells
 
 
 def _run_collector(w, name, inputs, check=True):
@@ -2084,6 +2161,29 @@ def test_pileup_tables_popscle_first_line(w):
             ("popscle", "plp"): (status, values)}, (name, table)
         assert _first_lines_by(table) == {("popscle", "plp"): (banner, _, 0, 0)}, name
     assert "popscle plp could not be read" in log, log
+
+
+def test_pileup_tables_cells_without_site_file(w):
+    # An engine whose site file cannot be read has its matrix rows unreadable
+    # and no cell rows: without the site file the counts have no denominator.
+    cs = fake_pileup(w)["cellsnp"]
+    d = w.path("collector_no_site_file")
+    d.mkdir()
+    out = {"matrices": d / "matrices.pileup.tsv", "cells": d / "cells.pileup.tsv.gz"}
+    cmd = [sys.executable, str(SCRIPTS / "collect_pileup_tables.py"), "--capture-id", "cap1",
+           "--log", str(d / "run.log")] + [x for u, f in out.items()
+                                           for x in ["--output", f"{u}={f}"]]
+    for f, name in [("base", "missing.base.vcf.gz"), ("samples", "cellSNP.samples.tsv"),
+                    ("dp", "cellSNP.tag.DP.mtx"), ("ad", "cellSNP.tag.AD.mtx"),
+                    ("oth", "cellSNP.tag.OTH.mtx")]:
+        cmd += ["--input", f"cellsnp_{f}={cs / name}"]
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert_qc_tables_pass(*out.values())
+    m = qc_io.read_table(out["matrices"])
+    assert list(m["matrix_status"]) == ["unreadable"] * 3 and m["n_rows_axis"].isna().all(), m
+    assert len(qc_io.read_table(out["cells"])) == 0
+    assert "the cellsnp site or barcode file could not be read" in (d / "run.log").read_text()
 
 
 def test_pileup_tables_stop_on_memory_error(w):
