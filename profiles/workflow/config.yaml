@@ -153,3 +153,18 @@ set-resources:
   merge_umi:
     threads: 1
     mem: "4GB"
+  # The panel QC rules read the capture's site VCF only (rules/qc.smk). Measured
+  # with /usr/bin/time on panels of 202,699 records (2 to 8 sample columns) and
+  # 6,015,810 records (2 and 3): qc_panel_axis peaked at 27 MB with under a
+  # minute of CPU; qc_panel_records at 0.19 GB and 2.0 GB, with under a minute
+  # of CPU, and at 2.0 GB on 6,015,810 records with 20 sample columns. Each took
+  # under a minute of walltime there; the runtime leaves room for a slower node
+  # and a slower read of the VCF.
+  qc_panel_axis:
+    threads: 1
+    mem: "1GB"
+    runtime: 30
+  qc_panel_records:
+    threads: 1
+    mem: "4GB"  # about twice the 2.0 GB peak
+    runtime: 30

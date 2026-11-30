@@ -4,9 +4,9 @@ The QC tables describe what each engine read and stored, one table per unit (a p
 
 ## Where they go
 
-- A capture's tables go in `<outs.root>/qc/<platform>/<capture_id>/`.
+- A capture's tables go in `<outs.qc>/<platform>/<capture_id>/`. `outs.qc` defaults to `<outs.root>/qc`, and a consumer that tracks the whole output folder can point it elsewhere (`qc_dir` in `workflow/rules/common.smk`).
 - The tables of the `empties` barcode set sit in an `empties/` subfolder with the same file names.
-- The metrics CSVs stay where they are, `<outs.root>/qc/<platform>/<capture_id>.metrics.csv` and `<outs.root>/qc/cohort_metrics.csv`.
+- The metrics CSVs stay where they are, `<outs.root>/qc/<platform>/<capture_id>.metrics.csv` and `<outs.root>/qc/cohort_metrics.csv`, whatever `outs.qc` says.
 - A file is named `<unit>.<module>[.<topic>].tsv[.gz]`, such as `cells.pileup.tsv.gz`. The topic names a second table on the same unit, such as `cells.pileup.by_class.tsv.gz`.
 
 ## Format
@@ -45,6 +45,55 @@ A column's type follows its name. A key part named `*_idx`, `*_row`, `pos` or `p
 
 A `category` column lists its words in `values`. A column whose words are not fixed in advance is an `id`, and so is every `_raw` column, since it keeps a tool's own words.
 
+## The tables
+
+### The panel: `panel_records.pileup.tsv.gz`, `panel_samples.pileup.tsv`, `panel.pileup.json`
+
+Every per-site table joins on `panel_record_idx`, the 1-based row of the VCF a capture's engines pile at (the resolved site VCF, or for a somatic capture under `somatic.non_snv: drop` its biallelic-SNV subset). These three files describe that VCF from the VCF alone, with no BAM and no matrix. Rule `qc_panel_axis` reads it with bcftools in `containers.bcftools` and writes three temporary files beside the tables, which only `qc_panel_records` reads. `qc_panel_records` writes the three files below. Both run for every capture under `qc: true`.
+
+| File | Key | One row per | Holds |
+|---|---|---|---|
+| `panel_records.pileup.tsv.gz` | `capture_id`, `panel_record_idx` | record, in file order | The four allele columns, REF and ALT in upper case (several ALT stay comma-joined); `record_type` (the classes of `workflow/scripts/check_site_types.sh`); repeats at the position and of the allele; whether cellsnp-lite 1.2.2 loads the record and vartrix 1.1.22 scores it; the positions the covered-variant scan tests; the sample count, the called, missing and other samples, `genotype_class` and the one sample that differs from all the others |
+| `panel_samples.pileup.tsv` | `capture_id`, `panel_sample_idx` | VCF sample column, in column order | `panel_sample` (the column name, not a `donor_id`); its count of 0/0, 0/1, 1/1, missing, half and other genotypes, and of filled `DS` and `GP` values |
+| `panel.pileup.json` | | capture | The record and sample counts, the three panel digests below, the bcftools version that wrote the text they cover, the INFO and FORMAT tags the header declares, and the REF check |
+
+**What the tables say about the samples.** No genotype matrix and no per-sample genotype column is written, but the tables still say this much:
+
+- Where every sample is called with one genotype, `genotype_class` (`all_hom_ref`, `all_het`, `all_hom_alt`) states that genotype for each sample. With one sample column it is that sample's genotype at every called record.
+- `private_panel_sample_idx` names the one sample whose genotype differs from all the others.
+- `panel_sample` holds the VCF's column names, which in a consumer's panel are often donor ids.
+
+The QC folder therefore needs the same access as the panel VCF. The souporcell engine's `variants.vcf` already carries every panel sample's genotypes in the same output tree, while an output tree of cellsnp or popscle alone held nothing derived from genotypes before these tables. `outs.qc` puts the QC tables in another folder.
+
+**The genotype classes.** A sample is called at a record when its GT is diploid with alleles 0 and 1 only (0/0, 0/1 or 1/1, in either phase).
+
+| `genotype_class` | Every sample called | The record |
+|---|---|---|
+| `all_hom_ref`, `all_het`, `all_hom_alt` | yes | all samples have that one genotype |
+| `polymorphic` | yes | the samples differ |
+| `incomplete` | no | a sample has a missing or half call, or the record's FORMAT has no GT |
+| `other_genotype` | no | no call is missing, and one is haploid, polyploid or names allele 2 or more |
+
+`n_samples_called`, `n_samples_missing` and `n_samples_other` sum to `n_samples`. A VCF with no sample column gives the same columns, with `n_samples` 0, the five genotype columns empty and `genotype_status` `no_genotypes_in_panel`, and a `panel_samples` table with a header and no row.
+
+**Alleles and engines.** REF and ALT are written in upper case, and repeats are counted on that form, so the file's own case is not kept. `cellsnp_loadable` and `vartrix_scorable` follow the tools' code. cellsnp-lite skips a record whose REF has more than one base, that has more than one ALT, or whose ALT has more than one base, and does not list what it skipped (its log gives only the count it loaded). vartrix ignores a record with more than one ALT, or whose ALT holds a character outside `ATGCatgc`, and keeps an empty matrix row for it. Neither column sees the reads. `vartrix_scorable` does not see the reference bases vartrix adds on each side of the ALT (100 by `--padding`), where an N also makes vartrix ignore the record, nor a `--valid-chars` or `--padding` option passed through `params.souporcell.extra`.
+
+**Digests.** The digests in `panel.pileup.json` are these commands, run in `containers.bcftools` as written:
+
+```bash
+bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\n' VCF | sha256sum   # site_axis_sha256
+bcftools query -l VCF | sha256sum                                # panel_samples_sha256, in column order
+bcftools view -H VCF | sha256sum                                 # panel_records_sha256, sites and genotypes
+```
+
+- `site_axis_sha256` covers the four allele columns of every record in file order, in the file's own case. It does not see the genotypes or the sample columns, nor two records of one allele swapped, whose lines are equal.
+- `panel_samples_sha256` covers the sample names in column order.
+- `panel_records_sha256` covers every column of every record as bcftools prints it: the site, ID, QUAL, FILTER and INFO, and every FORMAT field of every sample.
+- bcftools writes a record out again when it prints it, so two digests compare only under one bcftools version, which the file records beside them.
+- The site-axis and records passes count their lines, and `qc_panel_axis` stops when either count differs from the record list it read.
+
+**REF check.** It runs `bcftools norm --check-ref w` against `ref.souporcell.genome_fasta` when that file and its `.fai` exist, and counts the records whose REF differs from the FASTA (`ref_check_status` `checked`). It writes `no_reference` when there is no indexed FASTA, and `check_failed` when bcftools cannot check: one contig the FASTA lacks stops the check for the whole VCF. It changes nothing.
+
 ## Writing and reading from a script
 
 QC rules run `script:` files in the controller's environment (standard library, pandas and numpy). Snakemake 7.32 adds the folder of a local script to `sys.path`, so a script in `workflow/scripts/` imports the shared module by name:
@@ -58,6 +107,8 @@ cells = qc_io.read_table(path)                  # ids stay text, ints become Int
 
 Snakemake runs a copy of the script from `.snakemake/scripts/`, so a script finds repository files through `qc_io` (`qc_io.DICTIONARY`), not through its own `__file__`.
 
+`qc_io.write_json(path, record)` writes a JSON record whose bytes depend on its content only: keys sorted at every level, two spaces of indent, `\n` line ends and no time stamp. `qc_io.atomic_write_bytes(path, data)` writes any other file through a temporary file and a rename, as `write_table` and `write_json` do.
+
 `write_table` sorts and formats the frame by the dictionary and refuses, naming the column and the first bad value, every table the check below would fail. A table is named by its file, as the check names it. The writer also refuses a float of 2^53 or more in an `int` column, since such a float may not be the integer it stood for. It judges a share by the value it will write: a share outside 0 to 1 by a rounding residue (up to 1e-12) is written as 0 or 1, so the residue does not stop a rule. It converts each column once and lets pandas write the sorted rows in chunks, so its memory stays near that of the frame. `read_table` casts each column from the dictionary and checks nothing else.
 
 The rules themselves live in `workflow/scripts/qc_schema.py`, which the writer and the check both import. It uses the standard library only, so the check runs without pandas.
@@ -65,6 +116,6 @@ The rules themselves live in `workflow/scripts/qc_schema.py`, which the writer a
 ## Checks
 
 - `.tests/unit/check_qc_tables.py` reads the dictionary and checks every table under the paths it is given: the columns against the dictionary, the key columns first, no empty or repeated key, the row order, sorted pairs, no `NA`-like word outside a `_raw` column, the types (an `int` within int64), a category's listed words, the range of a share and no NUL character. It checks the dictionary as well, a category's list of words among it, and fails when the dictionary lists tables and none is found. It reads one row at a time and compares each key with the row above.
-- `./run_test.sh --check` runs it over `<outs.root>/qc` of the fixture config after the golden comparison.
+- `./run_test.sh --check` runs it over `outs.qc` of the fixture config (by default `<outs.root>/qc`) after the golden comparison.
 - The unit tests run the writer and the check on the same faulty tables, so a rule added to one and not the other fails a test.
 - A new QC rule is added to `QC_ALLOWED_RULES` in `.tests/unit/test_workflow.py`, so the test that keeps the pileup rules from running again on a finished capture lets it run (see the README, Testing).

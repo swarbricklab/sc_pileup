@@ -55,10 +55,24 @@ capture with too few empties or too little soup coverage shows up early. It
 only *reads* the pileup outputs, so it changes nothing downstream. See
 [`workflow/rules/qc.smk`](workflow/rules/qc.smk).
 
-Per-capture QC tables are tab-separated, with every column declared in
+Per-capture QC tables go under `<outs.qc>/<platform>/<capture_id>/` (`outs.qc`
+defaults to `<outs.root>/qc`), tab-separated, with every column declared in
 [`workflow/schemas/qc_columns.tsv`](workflow/schemas/qc_columns.tsv).
 [`docs/qc_tables.md`](docs/qc_tables.md) gives their layout and format, the
 shared code that writes them and the checks that guard them.
+
+The panel tables describe the site VCF each capture piles at, read from that VCF
+alone: one row per record (`panel_records.pileup.tsv.gz`) and one per VCF sample
+column (`panel_samples.pileup.tsv`). Each record is classed by its samples'
+genotypes (all 0/0, all 0/1, all 1/1, polymorphic, incomplete or another
+genotype). Where every sample shares one genotype the class states it for each
+of them, and with one sample it is that sample's genotype. No genotype matrix
+and no per-sample genotype column is written, and a VCF column is a
+`panel_sample`, not a `donor_id`. The QC folder therefore needs the same access
+as the panel VCF, and `outs.qc` can put it elsewhere. The souporcell engine's
+`variants.vcf` already carries every panel sample's genotypes in the output
+tree, while a tree of cellsnp or popscle alone held nothing derived from
+genotypes before these tables.
 
 ### Somatic site panels (`panel_kind: somatic`)
 
@@ -259,8 +273,8 @@ public fixture:
   diffs. CI (`.github/workflows/pr-validation.yml`) runs exactly this on the NCI
   qxub-runner for every PR. `--check` then runs
   [`.tests/unit/check_qc_tables.py`](.tests/unit/check_qc_tables.py) over the
-  QC folder of the fixture config, `<outs.root>/qc`, which fails when the column
-  dictionary lists tables and none is there.
+  QC folder of the fixture config (`outs.qc`, by default `<outs.root>/qc`), which
+  fails when the column dictionary lists tables and none is there.
 
 Separately, fast **unit tests** cover individual rules on tiny synthetic fixtures
 built from the text files in `.tests/unit/data/`. They run Snakemake with the

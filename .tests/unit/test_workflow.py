@@ -543,6 +543,8 @@ QC_ALLOWED_RULES = {
     "all",  # the target rule: planned whenever another rule is
     "capture_metrics",
     "cohort_metrics",
+    "qc_panel_axis",
+    "qc_panel_records",
 }
 HEAVY_ROW_ADVICE = (
     "Update a row only in a change that is meant to touch that rule, and say so in "
@@ -1294,6 +1296,27 @@ def test_qc_io_writes_deterministic_tables(w):
     assert again.read_text() == DEMO_TABLE                      # read, write: same text
 
 
+def test_qc_io_writes_json_and_bytes_atomically(w):
+    out = w.path("qc")
+    qc_io.atomic_write_bytes(out / "a.bin", b"ab\n")
+    assert (out / "a.bin").read_bytes() == b"ab\n"
+    record = {"b": [1, {"z": None, "y": True}], "a": "0101", "c": 0.5, "d": "\u00e9"}
+    want = ('{\n  "a": "0101",\n  "b": [\n    1,\n    {\n      "y": true,\n      "z": null\n'
+            '    }\n  ],\n  "c": 0.5,\n  "d": "\\u00e9"\n}\n')
+    qc_io.write_json(out / "r.json", record)
+    assert (out / "r.json").read_bytes() == want.encode(), (out / "r.json").read_text()
+    # The same content with its keys in another order writes the same bytes.
+    qc_io.write_json(out / "r2.json", dict(reversed(list(record.items()))))
+    assert (out / "r2.json").read_bytes() == want.encode()
+    try:
+        qc_io.write_json(out / "nan.json", {"x": float("nan")})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("write_json took NaN")
+    assert sorted(p.name for p in out.iterdir()) == ["a.bin", "r.json", "r2.json"]  # no temporary file
+
+
 def _naive_text(frame):
     """The text a writer without the table rules would write for `frame`: its
     columns and rows as given, a missing value empty."""
@@ -1492,7 +1515,7 @@ def test_qc_io_imports_beside_a_script(w):
     module, dictionary, n_tables = w.path("probe.txt").read_text().splitlines()
     assert Path(module).resolve() == (wf / "scripts/qc_io.py").resolve(), module
     assert Path(dictionary) == (wf / "schemas/qc_columns.tsv").resolve(), dictionary
-    assert n_tables == "0"
+    assert n_tables == "2"   # panel_records.pileup, panel_samples.pileup
 
 
 def _check(w, files, dictionary=None):
@@ -1614,6 +1637,84 @@ def test_check_qc_tables_holds_the_dictionary_to_its_rules(w):
         d.write_text(text)
         code, out = _check(w, {"demo.pileup.tsv": DEMO_TABLE}, dictionary=d)
         assert code == 1 and problem in out, f"{what}: expected '{problem}'\n{out}"
+
+
+# Lines of a job that a dry run prints and that differ between two runs of one
+# plan: its id, why it is planned, and the temporary files a dry run says it
+# would remove after it (printed where the scheduler happens to be).
+_DROPPED_JOB_LINES = re.compile(
+    r"^    (jobid|reason|priority):|^Would remove temporary output ")
+
+
+def _printed_jobs(stdout):
+    """{rule: [job text]} from a dry run's printed jobs: each job's lines
+    (inputs, outputs, log, wildcards, resources) without the lines in
+    _DROPPED_JOB_LINES, blank lines and time stamps."""
+    jobs, rule, lines = {}, None, []
+
+    def close():
+        if rule:
+            jobs.setdefault(rule, []).append("\n".join(lines))
+
+    for line in stdout.splitlines():
+        m = re.match(r"^(?:local)?(?:rule|checkpoint) (\w+):$", line)
+        if m or line.startswith("Job stats:") or re.match(r"^\[.+\]$", line):
+            close()
+            rule, lines = (m.group(1), [line]) if m else (None, [])
+        elif rule and line.strip() and not _DROPPED_JOB_LINES.match(line):
+            lines.append(line.rstrip())
+    close()
+    return jobs
+
+
+def test_outs_qc_default_and_override(w):
+    for f in ["pileup.bam", "barcodes.tsv.gz", "sites.vcf.gz", "genome.fa"]:
+        w.path(f).touch()
+    w.write_captures([dict(capture_id="cap1", platform="short", bam=w.path("pileup.bam"),
+                           barcodes=w.path("barcodes.tsv.gz"))],
+                     ["capture_id", "platform", "bam", "barcodes"])
+    # A Snakefile that includes the workflow and writes the variable out.
+    show = w.path("show_qc_dir.smk")
+    show.write_text(
+        f'include: "{REPO / "workflow/Snakefile"}"\n\n\n'
+        'rule show_qc_dir:\n    output:\n        "qc_dir.txt",\n    run:\n'
+        '        with open(output[0], "w") as fh:\n'
+        '            fh.write(str(qc_dir) + "\\n")\n')
+
+    def qc_dir_and_jobs(overrides, moved=None):
+        """(qc_dir, the dry run's text, {rule: its jobs, sorted}). Each job is
+        its printed lines (inputs, outputs, log, wildcards, shell) without its
+        id and reason; with `moved`, that folder is written as <outs.root>/qc
+        in the jobs."""
+        w.write_config(overrides)
+        w.path("qc_dir.txt").unlink(missing_ok=True)
+        res = subprocess.run(["snakemake", "--snakefile", str(show), "--configfile",
+                              str(w.path("config.yaml")), "--directory", str(w.root),
+                              "--cores", "1", "qc_dir.txt"], text=True, capture_output=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        plan = w.snakemake(dry=True, env=dict(os.environ, PYTHONHASHSEED="0")).stdout
+        text = plan.replace(str(moved) + "/", str(w.out / "qc") + "/") if moved else plan
+        jobs = {rule: sorted(texts) for rule, texts in _printed_jobs(text).items()}
+        return w.path("qc_dir.txt").read_text().strip(), plan, jobs
+
+    default, plan, jobs = qc_dir_and_jobs({"qc": True})
+    assert default == str(w.out / "qc"), default
+    assert str(w.out / "qc/short/cap1/panel_records.pileup.tsv.gz") in plan, plan
+    elsewhere = w.path("elsewhere/qc")
+    custom, custom_plan, custom_jobs = qc_dir_and_jobs(
+        {"qc": True, "outs": {"qc": str(elsewhere)}}, moved=elsewhere)
+    assert custom == str(elsewhere), custom
+    # Only the per-capture QC tables move, each with its own job: with the
+    # moved folder written back, every job is as it was. The metrics CSVs stay
+    # under <outs.root>/qc.
+    assert custom_jobs == jobs, (custom_jobs, jobs)
+    assert set(jobs) >= {"capture_metrics", "cohort_metrics", "qc_panel_axis", "qc_panel_records"}
+    assert str(elsewhere / "short/cap1/panel_records.pileup.tsv.gz") in custom_plan, custom_plan
+    for f in ["cohort_metrics.csv", "short/cap1.metrics.csv"]:
+        assert str(w.out / "qc" / f) in custom_plan and str(elsewhere / f) not in custom_plan
+    w.write_config({"outs": {"qcc": "x"}})              # the outs block stays closed
+    res = w.snakemake(dry=True, check=False)
+    assert res.returncode != 0 and "qcc" in res.stdout + res.stderr
 
 
 # --------------------------------------------------------------------------- #
@@ -2271,6 +2372,450 @@ def test_covered_variants_symbolic_alt_fails(w):
     assert res.returncode != 0, "the scan should refuse a symbolic ALT"
     log = (w.logs / "souporcell/short/cap1/covered_variants.log").read_text()
     assert "symbolic ALT or POS < 1" in log, log
+
+
+# --------------------------------------------------------------------------- #
+# The panel (rules qc_panel_axis and qc_panel_records)
+# --------------------------------------------------------------------------- #
+PANEL_OUTPUTS = ["panel_records.pileup.tsv.gz", "panel_samples.pileup.tsv", "panel.pileup.json"]
+PANEL_RECORDS_HEADER = [
+    "capture_id", "panel_record_idx", "chrom", "pos", "ref", "alt", "record_type",
+    "is_multiallelic", "n_records_same_pos", "is_multirecord_pos", "n_records_same_allele",
+    "cellsnp_loadable", "vartrix_scorable", "n_scan_pos", "n_samples", "n_samples_called",
+    "n_samples_missing", "n_samples_other", "genotype_class", "private_panel_sample_idx",
+    "genotype_status"]
+PANEL_SAMPLES_HEADER = [
+    "capture_id", "panel_sample_idx", "panel_sample", "n_gt_hom_ref", "n_gt_het",
+    "n_gt_hom_alt", "n_gt_missing", "n_gt_half", "n_gt_other", "n_ds_filled", "n_gp_filled"]
+# FAKE_PANEL's rows, every column written out (columns 7 on: record_type to
+# genotype_status). Record 4 has two ALT, so neither engine takes it, and two of
+# its samples name allele 2 (0/2, 1/2): other_genotype, one sample called.
+# Record 10 has a missing call: incomplete. Records 2 and 3 share a position;
+# 5 and 6 write one allele twice. Private samples: the one sample of three
+# whose genotype differs from the other two.
+FAKE_PANEL_TABLE = [
+    [1, "chr1", 100, "A", "G", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 3, 0, 0, "polymorphic", "", ""],
+    [2, "chr1", 200, "C", "G", "biallelic_snv", "false", 2, "true", 1, "true", "true", 1, 3, 3, 0, 0, "polymorphic", 1, ""],
+    [3, "chr1", 200, "C", "T", "biallelic_snv", "false", 2, "true", 1, "true", "true", 1, 3, 3, 0, 0, "polymorphic", 2, ""],
+    [4, "chr1", 300, "G", "A,T", "multiallelic", "true", 1, "false", 1, "false", "false", 1, 3, 1, 0, 2, "other_genotype", "", ""],
+    [5, "chr1", 400, "T", "C", "biallelic_snv", "false", 2, "true", 2, "true", "true", 1, 3, 3, 0, 0, "polymorphic", 1, ""],
+    [6, "chr1", 400, "T", "C", "biallelic_snv", "false", 2, "true", 2, "true", "true", 1, 3, 3, 0, 0, "polymorphic", 2, ""],
+    [7, "chr1", 500, "A", "C", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 3, 0, 0, "all_hom_ref", "", ""],
+    [8, "chr2", 100, "G", "A", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 3, 0, 0, "all_het", "", ""],
+    [9, "chr2", 200, "C", "T", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 3, 0, 0, "all_hom_alt", "", ""],
+    [10, "chr2", 300, "A", "G", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 2, 1, 0, "incomplete", "", ""],
+    [11, "chr2", 400, "T", "A", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 3, 3, 0, 0, "polymorphic", 2, ""],
+    [12, "chr2", 500, "GAT", "G", "indel", "false", 1, "false", 1, "false", "true", 3, 3, 3, 0, 0, "polymorphic", 1, ""],
+]
+# FAKE_SAMPLES' genotype counts over the twelve records: 0/0, 0/1, 1/1,
+# missing, half, other; then filled DS and GP (the fake panel has GT only).
+FAKE_SAMPLES_TABLE = [
+    [1, "0101", 5, 6, 1, 0, 0, 0, 0, 0],
+    [2, "0102", 4, 5, 1, 1, 0, 1, 0, 0],
+    [3, "0103", 8, 1, 2, 0, 0, 1, 0, 0],
+]
+
+
+def _tsv(header, rows, capture="cap1"):
+    return "".join("\t".join(str(x) for x in r) + "\n"
+                   for r in [header] + [[capture] + r for r in rows])
+
+
+def _config_path(w, *keys):
+    """A path from w's written config, resolved against w's folder (a config
+    may give it relative)."""
+    value = yaml.safe_load(w.path("config.yaml").read_text())
+    for k in keys:
+        value = value[k]
+    return w.root / value
+
+
+def _panel_paths(w, capture="cap1", platform="short"):
+    """The three panel files of a capture, under outs.qc (default <outs.root>/qc)
+    of w's written config."""
+    outs = yaml.safe_load(w.path("config.yaml").read_text())["outs"]
+    d = w.root / (outs.get("qc") or Path(outs["root"]) / "qc") / platform / capture
+    return [d / name for name in PANEL_OUTPUTS]
+
+
+def _panel_text(paths):
+    """(records table text, samples table text, the JSON record)."""
+    with gzip.open(paths[0], "rt", newline="") as fh:
+        records = fh.read()
+    return records, paths[1].read_text(), json.loads(paths[2].read_text())
+
+
+def _ran(res):
+    return sorted(re.findall(r"^(?:local)?rule (\w+):", res.stdout + res.stderr, re.M))
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _bcftools_version():
+    lines = sh("bcftools --version").stdout.splitlines()
+    return lines[0].split()[1] + "+htslib-" + lines[1].split()[2]
+
+
+def _site_type_counts(w, vcf):
+    """check_site_types.sh's counts on `vcf`: {class: n}."""
+    report = w.path("site_types.tsv")
+    sh(f"bash {SCRIPTS / 'check_site_types.sh'} {vcf} warn cap1 {report}")
+    r = read_tsv(report).iloc[0]
+    return {"biallelic_snv": int(r["n_biallelic_snv"]), "multiallelic": int(r["n_multiallelic"]),
+            "mnv": int(r["n_mnv"]), "indel": int(r["n_indel"]), "other": int(r["n_other"])}
+
+
+def _column(records_text, name):
+    i = PANEL_RECORDS_HEADER.index(name)
+    return [ln.split("\t")[i] for ln in records_text.splitlines()[1:]]
+
+
+def _type_counts(records_text):
+    types = _column(records_text, "record_type")
+    return {t: types.count(t) for t in ["biallelic_snv", "multiallelic", "mnv", "indel", "other"]}
+
+
+def _panel_workdir(w, vcf_text):
+    """One capture piled at a site VCF of `vcf_text`, with the panel tables on."""
+    for f in ["pileup.bam", "barcodes.tsv.gz"]:
+        w.path(f).touch()
+    w.path("panel.vcf").write_text(vcf_text)
+    w.bgzip_vcf(w.path("panel.vcf"), "sites.vcf.gz")
+    w.write_captures([dict(capture_id="cap1", platform="short", bam=w.path("pileup.bam"),
+                           barcodes=w.path("barcodes.tsv.gz"))],
+                     ["capture_id", "platform", "bam", "barcodes"])
+    w.write_config({"qc": True})
+
+
+def test_panel_records_fake_panel(w):
+    fake_pileup(w)
+    # On the finished tree a dry run plans the two panel rules once, beside the
+    # metrics rules, and nothing that piles.
+    plan, out = planned_rules(w)
+    assert plan == {"all": 1, "capture_metrics": 1, "cohort_metrics": 1,
+                    "qc_panel_axis": 1, "qc_panel_records": 1}, out
+    paths = _panel_paths(w)
+    res = w.snakemake(paths)
+    assert _ran(res) == ["qc_panel_axis", "qc_panel_records"], res.stdout + res.stderr
+    records, samples, panel = _panel_text(paths)
+    assert records == _tsv(PANEL_RECORDS_HEADER, FAKE_PANEL_TABLE), records
+    assert samples == _tsv(PANEL_SAMPLES_HEADER, FAKE_SAMPLES_TABLE), samples
+    # The digests, computed here from FAKE_PANEL and not by bcftools.
+    sites = "".join(f"{c}\t{p}\t{r}\t{a}\n" for _, c, p, r, a, _ in FAKE_PANEL)
+    lines = "".join(_vcf_line(i) + "\n" for i in range(1, len(FAKE_PANEL) + 1))
+    assert panel == {
+        "capture_id": "cap1", "n_records": 12, "n_samples": 3,
+        "site_axis_sha256": _sha(sites), "panel_samples_sha256": _sha("0101\n0102\n0103\n"),
+        "panel_records_sha256": _sha(lines), "bcftools_version": _bcftools_version(),
+        "genotype_status": "", "info_tags": [], "format_tags": ["GT"],
+        "ref_check_status": "checked", "n_records_ref_mismatch": 0}, panel
+    # The JSON is written with sorted keys, two spaces of indent and a final \n.
+    assert paths[2].read_text() == json.dumps(panel, sort_keys=True, indent=2) + "\n"
+    # The record types are check_site_types.sh's.
+    assert _type_counts(records) == _site_type_counts(w, _config_path(w, "deps", "sites_vcf"))
+    # The temporary files are gone, and the tables pass the table check.
+    left = sorted(p.name for p in paths[0].parent.iterdir())
+    assert left == sorted(PANEL_OUTPUTS), left
+    assert assert_qc_tables_pass(paths[0].parent) == 2
+    # Byte-identical on a second run, and outside Snakemake on the same inputs.
+    first = [p.read_bytes() for p in paths]
+    time.sleep(1.1)
+    res = w.snakemake(paths, extra=["--forcerun=qc_panel_axis", "--notemp"])
+    assert [p.read_bytes() for p in paths] == first
+    axis = [paths[0].parent / ("panel_axis." + n + ".txt") for n in ("records", "samples", "summary")]
+    cli = w.path("cli")
+    cli.mkdir()
+    subprocess.run([sys.executable, str(SCRIPTS / "qc_panel_records.py"), "cap1"]
+                   + [str(p) for p in axis] + [str(cli / n) for n in PANEL_OUTPUTS],
+                   check=True, capture_output=True, text=True)
+    assert [(cli / n).read_bytes() for n in PANEL_OUTPUTS] == first
+
+
+def test_panel_records_digest_controls(w):
+    # The negative controls of UNITS.md "Checks", and the REF check's cases.
+    fake_pileup(w)
+    paths = _panel_paths(w)
+    w.snakemake(paths)
+    base = _panel_text(paths)[2]
+
+    genome_fa = _config_path(w, "ref", "souporcell", "genome_fasta")
+    tries = iter(range(1, 100))
+
+    def again(lines, samples=FAKE_SAMPLES, genome=genome_fa):
+        """The panel's JSON record for a new site VCF of `lines` (and a genome)."""
+        n = next(tries)
+        src = w.path(f"control_{n}.vcf")
+        src.write_text(_vcf_header().replace("\t".join(FAKE_SAMPLES), "\t".join(samples))
+                       + "".join(ln + "\n" for ln in lines))
+        vcf = w.bgzip_vcf(src, f"control_{n}.vcf.gz")
+        write_fake_config(w, {"deps": {"sites_vcf": str(vcf)},
+                              "ref": {"souporcell": {"genome_fasta": str(genome)}}})
+        w.snakemake(paths, extra=["--forcerun=qc_panel_axis"])
+        return _panel_text(paths)[2]
+
+    lines = [_vcf_line(i) for i in range(1, len(FAKE_PANEL) + 1)]
+    # One sample's genotypes replaced: only panel_records_sha256 changes.
+    replaced = [ln.rsplit("\t", 1)[0] + "\t0/0" for ln in lines]
+    rec = again(replaced)
+    assert rec["panel_records_sha256"] != base["panel_records_sha256"]
+    assert (rec["site_axis_sha256"], rec["panel_samples_sha256"]) == (
+        base["site_axis_sha256"], base["panel_samples_sha256"])
+    # Two sample columns swapped, with their genotypes: the samples digest and
+    # the records digest change, the site axis does not.
+    swapped = ["\t".join(f[:9] + [f[10], f[9], f[11]]) for f in (ln.split("\t") for ln in lines)]
+    rec = again(swapped, samples=[FAKE_SAMPLES[1], FAKE_SAMPLES[0], FAKE_SAMPLES[2]])
+    assert rec["panel_samples_sha256"] == _sha("0102\n0101\n0103\n") != base["panel_samples_sha256"]
+    assert rec["panel_records_sha256"] != base["panel_records_sha256"]
+    assert rec["site_axis_sha256"] == base["site_axis_sha256"]
+    # Two records of one allele swapped (5 and 6, whose carriers differ): the
+    # records digest sees it, the site axis cannot.
+    twins = lines[:4] + [lines[5], lines[4]] + lines[6:]
+    rec = again(twins)
+    assert rec["panel_records_sha256"] != base["panel_records_sha256"]
+    assert rec["site_axis_sha256"] == base["site_axis_sha256"]
+    # One REF base changed in the genome: one mismatch, the VCF unchanged. The
+    # fake genome has 60 bases a line, so chr1:100 (record 1, REF A) is base
+    # 40 of chr1's second line.
+    genome = genome_fa.read_text().splitlines(True)
+    fai = Path(str(genome_fa) + ".fai").read_text()
+    _, _, pos, ref, _, _ = FAKE_PANEL[0]
+    line = list(genome[2])
+    assert line[pos - 61] == ref
+    line[pos - 61] = "T"
+    genome2 = w.path("genome2.fa")
+    genome2.write_text("".join(genome[:2] + ["".join(line)] + genome[3:]))
+    w.path("genome2.fa.fai").write_text(fai)
+    rec = again(lines, genome=genome2)
+    assert (rec["ref_check_status"], rec["n_records_ref_mismatch"]) == ("checked", 1), rec
+    assert rec["panel_records_sha256"] == base["panel_records_sha256"]
+    # A genome without chr2: norm cannot check the VCF, and the job goes on.
+    genome3 = w.path("genome3.fa")
+    genome3.write_text("".join(ln for ln in genome[:genome.index(">chr2\n")]))
+    w.path("genome3.fa.fai").write_text(fai.splitlines(True)[0])
+    rec = again(lines, genome=genome3)
+    assert (rec["ref_check_status"], rec["n_records_ref_mismatch"]) == ("check_failed", None), rec
+    # No index beside the genome: the check is not run.
+    rec = again(lines, genome=w.path("genome_without_fai.fa"))
+    assert (rec["ref_check_status"], rec["n_records_ref_mismatch"]) == ("no_reference", None), rec
+
+
+def test_panel_axis_stops_when_its_passes_disagree(w):
+    # Negative control of the record-count guard in qc_panel_axis.sh: a
+    # stand-in bcftools whose `view -H` drops the last record.
+    src = w.path("panel.vcf")
+    src.write_text(_vcf_header() + "".join(_vcf_line(i) + "\n" for i in range(1, 4)))
+    vcf = w.bgzip_vcf(src, "sites.vcf.gz")
+    shim = w.path("bin")
+    shim.mkdir()
+    (shim / "bcftools").write_text(
+        "#!/bin/bash\n"
+        f'if [[ "$1 $2" == "view -H" ]]; then {shutil.which("bcftools")} "$@" | sed \'$d\'\n'
+        f'else exec {shutil.which("bcftools")} "$@"; fi\n')
+    (shim / "bcftools").chmod(0o755)
+    out = [str(w.path(n)) for n in ("records.txt", "samples.txt", "summary.txt")]
+    cmd = ["bash", str(SCRIPTS / "qc_panel_axis.sh"), str(vcf)] + out
+    assert subprocess.run(cmd, text=True, capture_output=True).returncode == 0
+    res = subprocess.run(cmd, text=True, capture_output=True,
+                         env=dict(os.environ, PATH=str(shim) + os.pathsep + os.environ["PATH"]))
+    assert res.returncode != 0 and "the records pass read 2 records" in res.stderr, res.stderr
+
+
+def test_panel_records_sites_only(w):
+    # The somatic fixture has no sample column. Under non_snv: warn the engines
+    # pile at it; under drop, at its biallelic-SNV subset, whose rows are then
+    # the panel records. Its lower-case snv2 (c>t) is written in upper case.
+    _somatic_workdir(w)
+    # columns 3 to 13 (chrom to vartrix_scorable); then n_scan_pos, n_samples 0
+    # and the genotype columns empty, with the status
+    rows = {
+        "snv1": ["chrT", 100, "A", "G", "biallelic_snv", "false", 1, "false", 1, "true", "true"],
+        "snv2": ["chrT", 200, "C", "T", "biallelic_snv", "false", 1, "false", 1, "true", "true"],
+        "ins1": ["chrT", 300, "G", "GTT", "indel", "false", 1, "false", 1, "false", "true"],
+        "mnv1": ["chrT", 400, "AC", "GT", "mnv", "false", 1, "false", 1, "false", "true"],
+        "snv3": ["chrT", 500, "T", "C", "biallelic_snv", "false", 1, "false", 1, "true", "true"],
+    }
+    scan = {"mnv1": 2}
+    for mode, ids in [("warn", ["snv1", "snv2", "ins1", "mnv1", "snv3"]),
+                      ("drop", ["snv1", "snv2", "snv3"])]:
+        w.write_config({"panel_kind": "somatic", "somatic": {"non_snv": mode}, "qc": True})
+        paths = _panel_paths(w)
+        for p in paths:
+            p.unlink(missing_ok=True)
+        w.snakemake(paths)
+        records, samples, panel = _panel_text(paths)
+        want = [[i] + rows[r] + [scan.get(r, 1), 0, "", "", "", "", "", "no_genotypes_in_panel"]
+                for i, r in enumerate(ids, 1)]
+        assert records == _tsv(PANEL_RECORDS_HEADER, want), (mode, records)
+        assert samples == _tsv(PANEL_SAMPLES_HEADER, []), (mode, samples)
+        # the digest covers the file's own text, lower case included
+        sites = "".join("\t".join(str(x) for x in rows[r][:4]) + "\n" for r in ids)
+        assert panel["n_records"] == len(ids) and panel["n_samples"] == 0, panel
+        assert panel["site_axis_sha256"] == _sha(sites.replace("C\tT", "c\tt")), (mode, panel)
+        assert panel["panel_samples_sha256"] == _sha(""), panel
+        assert panel["genotype_status"] == "no_genotypes_in_panel", panel
+        assert panel["ref_check_status"] == "no_reference", panel   # genome.fa has no .fai
+        assert assert_qc_tables_pass(paths[0].parent) == 2
+
+
+# Edge cases of the allele rules and the tag counts: a sites file with two
+# samples, one like a WGS donor (no DS or GP) and one like an array donor.
+EDGE_VCF = """##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##contig=<ID=chr2,length=1000>
+##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">
+##INFO=<ID=R2,Number=1,Type=Float,Description="Imputation R2">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=DS,Number=A,Type=Float,Description="Dosage">
+##FORMAT=<ID=GP,Number=G,Type=Float,Description="Genotype probabilities">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	wgs1	0201
+chr1	1	at_one	AC	A	.	PASS	.	GT:DS:GP	0/1:.:.	0|1:1:0,1,0
+chr1	10	n_ref	N	A	.	PASS	.	GT:DS:GP	0/0:.:.	1|0:0.9:0.05,0.9,0.05
+chr1	20	star	A	*	.	PASS	.	GT	0/1	0/0
+chr1	30	sym	A	<DEL>	.	PASS	.	GT:DS:GP	0/1:.:.	0/0:0:1,0,0
+chr1	40	no_alt	A	.	.	PASS	.	GT	0/0	0/0
+chr1	50	lower	a	c	.	PASS	.	GT:DS:GP	1/1:.:.	1/1:2:0,0,1
+chr1	60	alt_n	A	N	.	PASS	.	GT:DS:GP	./1:.:.	.|.:.:.,.,.
+chr1	70	multi	AT	A,ATT	.	PASS	.	GT:DS:GP	1:.:.	0/2:1,0:.
+"""
+# Columns 7 on, as FAKE_PANEL_TABLE. A one-base N REF is an mnv by
+# check_site_types.sh's rules; ALT *, <DEL> and . are other. cellsnp-lite loads
+# a one-character REF and ALT whatever the character; vartrix needs ALT in
+# ATGCatgc (or no ALT). Record 7 has a half call (./1) and a missing one;
+# record 8 a haploid call (1) and one naming allele 2.
+EDGE_TABLE = [
+    [1, "chr1", 1, "AC", "A", "indel", "false", 1, "false", 1, "false", "true", 1, 2, 2, 0, 0, "all_het", "", ""],
+    [2, "chr1", 10, "N", "A", "mnv", "false", 1, "false", 1, "true", "true", 1, 2, 2, 0, 0, "polymorphic", "", ""],
+    [3, "chr1", 20, "A", "*", "other", "false", 1, "false", 1, "true", "false", 1, 2, 2, 0, 0, "polymorphic", "", ""],
+    [4, "chr1", 30, "A", "<DEL>", "other", "false", 1, "false", 1, "false", "false", 1, 2, 2, 0, 0, "polymorphic", "", ""],
+    [5, "chr1", 40, "A", ".", "other", "false", 1, "false", 1, "true", "true", 1, 2, 2, 0, 0, "all_hom_ref", "", ""],
+    [6, "chr1", 50, "A", "C", "biallelic_snv", "false", 1, "false", 1, "true", "true", 1, 2, 2, 0, 0, "all_hom_alt", "", ""],
+    [7, "chr1", 60, "A", "N", "mnv", "false", 1, "false", 1, "true", "false", 1, 2, 0, 2, 0, "incomplete", "", ""],
+    [8, "chr1", 70, "AT", "A,ATT", "multiallelic", "true", 1, "false", 1, "false", "false", 2, 2, 0, 0, 2, "other_genotype", "", ""],
+]
+EDGE_SAMPLES_TABLE = [
+    [1, "wgs1", 2, 3, 1, 0, 1, 1, 0, 0],
+    [2, "0201", 3, 2, 1, 1, 0, 1, 5, 4],
+]
+
+
+def test_panel_records_edge_alleles_and_tags(w):
+    _panel_workdir(w, EDGE_VCF)
+    paths = _panel_paths(w)
+    w.snakemake(paths)
+    records, samples, panel = _panel_text(paths)
+    assert records == _tsv(PANEL_RECORDS_HEADER, EDGE_TABLE), records
+    assert samples == _tsv(PANEL_SAMPLES_HEADER, EDGE_SAMPLES_TABLE), samples
+    assert (panel["info_tags"], panel["format_tags"]) == (["AF", "R2"], ["GT", "DS", "GP"]), panel
+    assert panel["ref_check_status"] == "no_reference", panel     # no genome.fa here
+    assert _type_counts(records) == _site_type_counts(w, _config_path(w, "deps", "sites_vcf"))
+    assert assert_qc_tables_pass(paths[0].parent) == 2
+
+
+# One sample: where every sample shares one genotype, the class states it, and
+# with one sample that is the sample's own genotype on every called record.
+# Record 4 has no GT in its FORMAT (bcftools prints "." for it).
+ONE_SAMPLE_VCF = """##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=DS,Number=A,Type=Float,Description="Dosage">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	0301
+chr1	10	hom_ref	A	G	.	PASS	.	GT	0/0
+chr1	20	het	C	T	.	PASS	.	GT	0|1
+chr1	30	hom_alt	G	A	.	PASS	.	GT	1/1
+chr1	40	no_gt	T	C	.	PASS	.	DS	0.5
+chr1	50	half	A	C	.	PASS	.	GT	./1
+chr1	60	haploid	A	T	.	PASS	.	GT	1
+"""
+ONE_SAMPLE_CLASSES = [  # n_samples_called, _missing, _other, genotype_class
+    [1, 0, 0, "all_hom_ref"], [1, 0, 0, "all_het"], [1, 0, 0, "all_hom_alt"],
+    [0, 1, 0, "incomplete"], [0, 1, 0, "incomplete"], [0, 0, 1, "other_genotype"]]
+# Three samples, one of them alone: a lone 1/1 among 0/0, a lone 0/0 among 1/1,
+# a lone 0/0 among two 0/1 written in other phases, and a missing call.
+LONE_SAMPLE_VCF = """##fileformat=VCFv4.2
+##contig=<ID=chr1,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	s1	s2	s3
+chr1	10	lone_alt	A	G	.	PASS	.	GT	0/0	0/0	1/1
+chr1	20	lone_ref	C	T	.	PASS	.	GT	1/1	0/0	1/1
+chr1	30	lone_phase	G	A	.	PASS	.	GT	0|1	1/0	0/0
+chr1	40	lone_missing	T	C	.	PASS	.	GT	0/0	0/0	./.
+"""
+LONE_SAMPLE_CLASSES = [  # as ONE_SAMPLE_CLASSES, then private_panel_sample_idx
+    [3, 0, 0, "polymorphic", 3], [3, 0, 0, "polymorphic", 2],
+    [3, 0, 0, "polymorphic", 3], [2, 1, 0, "incomplete", ""]]
+
+
+def test_panel_records_one_sample_and_lone_samples(w):
+    i = PANEL_RECORDS_HEADER.index("n_samples")
+    for vcf, want, samples in [
+            (ONE_SAMPLE_VCF, [c + [""] for c in ONE_SAMPLE_CLASSES], [[1, "0301", 1, 1, 1, 1, 1, 1, 1, 0]]),
+            (LONE_SAMPLE_VCF, LONE_SAMPLE_CLASSES, [[1, "s1", 2, 1, 1, 0, 0, 0, 0, 0],
+                                                    [2, "s2", 3, 1, 0, 0, 0, 0, 0, 0],
+                                                    [3, "s3", 1, 0, 2, 1, 0, 0, 0, 0]])]:
+        _panel_workdir(w, vcf)
+        paths = _panel_paths(w)
+        for p in paths:
+            p.unlink(missing_ok=True)
+        w.snakemake(paths)
+        records, samples_text, _ = _panel_text(paths)
+        rows = [ln.split("\t") for ln in records.splitlines()[1:]]
+        got = [[int(r[i])] + [int(x) for x in r[i + 1:i + 4]] + [r[i + 4]]
+               + [int(r[i + 5]) if r[i + 5] else ""] for r in rows]
+        k = len(samples)
+        assert got == [[k] + c for c in want], (got, want)
+        assert samples_text == _tsv(PANEL_SAMPLES_HEADER, samples), samples_text
+        assert assert_qc_tables_pass(paths[0].parent) == 2
+
+
+def test_panel_records_scan_positions(w):
+    # n_scan_pos against the scan itself: a stand-in samtools on PATH keeps the
+    # BED of the positions covered_variants.sh reads depth at (one line per
+    # record with a tested position, in record order), then runs samtools.
+    _scan_workdir(w)
+    sites = w.bgzip_vcf(DATA / "scan_sites.vcf", "sites.vcf.gz")
+    bed = w.path("tested.bed")
+    shim = w.path("bin")
+    shim.mkdir()
+    (shim / "samtools").write_text(
+        '#!/bin/sh\nprev=\nfor a in "$@"; do\n'
+        f'    if [ "$prev" = -b ]; then cp "$a" {bed}; fi\n'
+        '    prev=$a\ndone\n'
+        f'exec {shutil.which("samtools")} "$@"\n')
+    (shim / "samtools").chmod(0o755)
+    env = dict(os.environ, PATH=str(shim) + os.pathsep + os.environ["PATH"])
+    w.write_config({"engines": ["souporcell"], "qc": True,
+                    "params": {"souporcell": {"min_cov": 2, "max_cov": 4}}}, sites=sites)
+    w.snakemake([w.out / SCAN_OUT] + _panel_paths(w), env=env)
+    tested = [int(e) - int(s) for _, s, e in (ln.split("\t") for ln in bed.read_text().splitlines())]
+    n_scan = [int(n) for n in _column(_panel_text(_panel_paths(w))[0], "n_scan_pos")]
+    assert len(n_scan) == 16 and n_scan[0] == 0, n_scan   # pos_one: POS 1, one base
+    assert [n for n in n_scan if n] == tested, (n_scan, tested)
+
+
+def test_panel_records_cellsnp_loads(w):
+    # cellsnp-lite itself (1.2.2 in the unit environment) lists the records it
+    # skips with --printSkipSNPs, passed through platform_args here only. The
+    # records it loads are those cellsnp_loadable marks, on the fake panel and
+    # on the edge cases.
+    fake_pileup(w)
+    w.path("edge.vcf").write_text(EDGE_VCF)
+    edge = w.bgzip_vcf(w.path("edge.vcf"), "edge.vcf.gz")
+    target = _config_path(w, "outs", "root") / "cellsnp/short/cap1/cellSNP.tag.AD.mtx"
+    for sites in [_config_path(w, "deps", "sites_vcf"), edge]:
+        write_fake_config(w, {"deps": {"sites_vcf": str(sites)},
+                              "params": {"cellsnp_lite": {"platform_args": {"short": "--printSkipSNPs"}}}})
+        w.snakemake([target], extra=["--forcerun=cellsnp_pileup"])
+        log = (_config_path(w, "outs", "logs") / "cellsnp/short/cap1.log").read_text()
+        skipped = sorted(int(n) for n in re.findall(r"skip No\.(\d+) SNP", log))
+        loaded = int(re.search(r"fetching (\d+) candidate variants", log).group(1))
+        w.snakemake(_panel_paths(w), extra=["--forcerun=qc_panel_axis"])
+        records = _panel_text(_panel_paths(w))[0]
+        loadable = _column(records, "cellsnp_loadable")
+        assert skipped == [i for i, x in enumerate(loadable, 1) if x == "false"], (sites.name, skipped, log)
+        assert loaded == loadable.count("true"), (sites.name, loaded)
+    assert skipped == [1, 4, 8], skipped     # the edge cases: REF of two bases, <DEL>, two ALT
 
 
 # --------------------------------------------------------------------------- #
