@@ -112,11 +112,11 @@ The souporcell engine's covered-variant scan (`souporcell_covered_variants`, `wo
 - **What the table step stops on.** It reads the allele and contig columns as text and the rest as integers, and writes through `qc_io.write_table`, so it stops where the scan does not: an allele or contig that reads as a missing value (`NA` and the other words the writer refuses), a POS written in hexadecimal (BusyBox awk in the samtools image reads `0x0c` as 12), and bytes in either VCF that are not UTF-8.
 - **Cost and switch.** It reads each capture's BAM again with one CPU, which `qc: true` alone never does, so it has its own switch, `qc_scan_depth` (default `false`). The profile entries of the two rules in `profiles/workflow/config.yaml` give the measured time and memory. The rerun guard of the unit tests digests `souporcell_scan_depth` and its script (`QC_COSTLY_RULES`), so an edit to either shows there.
 
-### The pileup tables: `matrices.pileup.tsv`
+### The pileup tables: `matrices.pileup.tsv`, `cells.pileup.tsv.gz`
 
 Rule `collect_pileup_tables` writes these tables for every capture under `qc: true`, one job per capture. For each barcode set that ran and each engine that ran for the capture, it reads every matrix once, in chunks of entries, and never makes a dense matrix. It reads kept outputs only: the matrices, `cellSNP.base.vcf.gz`, `cellSNP.samples.tsv`, `variants.vcf`, `barcodes.tsv` and popscle's merged `pileup.{var,cel,plp}.gz`. A later table from the same pass is one more output of the rule, so on a finished tree the rule runs again once per capture, reads every matrix again and rewrites the tables it wrote before, and no pileup rule runs.
 
-**Memory.** The job's memory follows the entry lines of the engine it is reading, not the panel: about 100 bytes per line, summed over that engine's matrices (for vartrix, `ref.mtx` and `alt.mtx` together). The 8GB in `profiles/workflow/config.yaml` therefore holds about 80 million entry lines of one engine. Above that PBS stops the job for memory, the retries ask for the same 8GB, and the rule fails without writing a table. Raise the rule's `mem` in the profile for such a capture.
+**Memory.** The job writes both tables from one pass. Its memory follows the entry lines of the engine it is reading, not the panel: about 100 bytes per line, summed over that engine's matrices (for vartrix, `ref.mtx` and `alt.mtx` together). The 8GB in `profiles/workflow/config.yaml` therefore holds about 80 million entry lines of one engine. Above that PBS stops the job for memory, the retries ask for the same 8GB, and the rule fails without writing a table. Raise the rule's `mem` in the profile for such a capture.
 
 #### `matrices.pileup.tsv`
 
@@ -157,6 +157,34 @@ Four kinds of nothing stay apart:
 A record that an engine's site file holds twice is two rows of its matrices, and each copy counts in `n_rows_axis` and `n_rows_with_entry`. The panel can write a record twice, and the covered-variant scan writes a record of several bases once for each covered stretch it overlaps. A map from each engine row to its panel record (the row map) tells the copies apart, and this table does not hold one.
 
 What it cannot see: a count that is wrong but agrees with the file's size line, its axes, its sibling files and the base VCF. The checks show that the files are consistent, not that the counts are right. A record or barcode that the engine dropped before writing its files leaves no trace here.
+
+#### `cells.pileup.tsv.gz`
+
+One row per barcode of each matrix engine's barcode file: `cellSNP.samples.tsv` for cellSNP-lite and souporcell's `barcodes.tsv` for vartrix. These are the barcodes each engine was given, the capture's barcode list in the cells set and the selected empty droplets in the empties set (cellSNP-lite only), so a barcode outside them has no row. The key is `capture_id`, `pileup_engine`, `barcode`, and `cellsnp_col` or `vartrix_col` gives the barcode's column in the engine's matrices, since cellSNP-lite sorts the barcodes and vartrix keeps the input order. Each row says how much allele evidence the engine stored for the barcode: the sites it has an entry at, and its molecules by allele summed over those sites.
+
+| Column | cellsnp rows | souporcell rows |
+|---|---|---|
+| `n_sites_entry` | Sites with a DP, AD or OTH entry | Sites with a line in `ref.mtx` or `alt.mtx` |
+| `n_sites_ref`, `n_sites_alt` | DP minus AD above 0; AD above 0 | `ref.mtx` above 0; `alt.mtx` above 0 |
+| `n_sites_both`, `n_sites_either` | Both; either | Both; either |
+| `n_sites_other_only` | OTH above 0 with no REF or ALT | Empty |
+| `n_umi_ref`, `n_umi_alt` | DP minus AD; AD | `ref.mtx`; `alt.mtx` |
+| `n_umi_other` | OTH | Empty |
+| `n_zero_lines` | Empty | Lines with REF 0 and ALT 0 |
+
+- On cellsnp rows, `n_sites_entry` is `n_sites_either` plus `n_sites_other_only`. On souporcell rows it is `n_sites_either` plus `n_zero_lines`.
+- On cellsnp rows, `n_sites_either` is the number of sites with a DP entry. vireo reports the same count as the cell's `n_vars` when its donor file holds every record the pileup stored.
+- A molecule is what the engine counts at one site, and the two engines count differently. cellSNP-lite counts one per barcode and UMI, by default the raw UMI (`UR`; a `--UMItag` in `platform_args` overrides it), and the UMI's first read gives its base. vartrix counts one per `UB` whose scored reads agree on one allele at 75 per cent or more. Summed over sites, a molecule that covers two records at one position, or several sites, counts at each.
+- A record that an engine's site file holds twice is two sites here, and each copy counts in the `n_sites_` and `n_umi_` columns. The row map tells the copies apart, as for `matrices.pileup.tsv`.
+
+Four kinds of nothing stay apart:
+
+- A barcode of the barcode file with no entry is a row of zeros. A barcode outside the file has no row.
+- A site the engine stored where the barcode has no entry counts in none of the `n_sites_` columns. A site the engine did not store is not in its site file.
+- A vartrix zero line counts in `n_sites_entry` and `n_zero_lines` and in no allele column.
+- An engine that did not run has no rows, and neither has one whose site or barcode file could not be read; `matrices.pileup.tsv` records the second as `unreadable`. One whose site and barcode files were read and a matrix was not has rows with `counts_status` `unreadable` and empty counts. popscle has no rows, since its allele codes are not read; `matrices.pileup.tsv` records that it ran.
+
+What it cannot see: whether the sites tell the pool's donors apart, which needs the panel's genotypes and the demux calls, and which donor or the soup a molecule came from.
 
 ## Writing and reading from a script
 

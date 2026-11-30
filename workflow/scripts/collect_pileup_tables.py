@@ -7,6 +7,9 @@ that ran for the capture, it reads every matrix once, in chunks, and writes:
   matrices.pileup.tsv  one row per engine file: the file against its own size line,
                        against the engine's site and barcode files, its bad entries,
                        its coverage, and the checks between sibling files
+  cells.pileup.tsv.gz  one row per barcode of each matrix engine's barcode file: the
+                       sites it has an entry at, with REF, with ALT, with both, with
+                       either and with other bases only, and its molecules by allele
 
 The tables of the cells set go in <outs.qc>/<platform>/<capture_id>/ and those of
 the empties set in its empties/ subfolder, with the same names. Every column is
@@ -18,7 +21,7 @@ start with empties_):
   cellsnp     cellsnp_base, cellsnp_samples, cellsnp_dp, cellsnp_ad, cellsnp_oth
   souporcell  souporcell_variants, souporcell_barcodes, souporcell_ref, souporcell_alt
   popscle     popscle_var, popscle_cel, popscle_plp
-Outputs, by name: matrices, empties_matrices.
+Outputs, by name: matrices and cells, and empties_matrices and empties_cells.
 
 How each engine's files are read:
   - A MatrixMarket file is streamed in chunks of entries (qc_io.iter_mtx) into
@@ -34,7 +37,11 @@ How each engine's files are read:
   - popscle writes no matrix. pileup.plp.gz holds one line per droplet and SNP,
     with one allele code per UMI. Its droplet and SNP numbers are read as 0-based
     positions in pileup.cel.gz and pileup.var.gz, and its first line is taken as
-    its header, as popscle's reader takes it. The allele codes are not read.
+    its header, as popscle's reader takes it. The allele codes are not read, so
+    popscle has a row in matrices.pileup.tsv and none in cells.pileup.tsv.gz.
+  - The tables per barcode (and a later table per site) are sums over one set of
+    stored positions per engine (Entries): the union of the positions of the
+    engine's matrices, with each matrix's value there.
 
 Nothing here stops on bad data. A check that fails is a count. A file that cannot
 be parsed, or opened, gives its rows the status unreadable with their counts
@@ -81,6 +88,11 @@ MATRIX_COLUMNS = [
     "n_entries_without_dp_entry", "n_entries_above_dp",
     "n_rows_sum_differs_from_base_info",
     "n_lines_unpaired", "n_zero_lines",
+]
+CELL_COLUMNS = [
+    "capture_id", "pileup_engine", "barcode", "counts_status", "cellsnp_col", "vartrix_col",
+    "n_sites_entry", "n_sites_ref", "n_sites_alt", "n_sites_both", "n_sites_either",
+    "n_sites_other_only", "n_umi_ref", "n_umi_alt", "n_umi_other", "n_zero_lines",
 ]
 log = logging.getLogger("collect_pileup_tables")
 
@@ -262,6 +274,64 @@ def union_values(matrices):
     return positions, out
 
 
+class Entries:
+    """An engine's stored positions: the union of its matrices' in-range
+    positions, with REF, ALT and other-base molecules at each (other is None
+    for vartrix, which counts no other base). cellSNP-lite's REF is DP minus AD,
+    taken as 0 where AD is above DP. A position is (row - 1) * n_cols + (col - 1),
+    so a table per barcode sums by `col` and a table per site by
+    positions // n_cols."""
+
+    def __init__(self, positions, n_cols, ref, alt, other=None):
+        self.positions, self.n_cols = positions, n_cols
+        self.ref, self.alt, self.other = ref, alt, other
+
+    @property
+    def col(self):
+        """The 0-based barcode column of each position."""
+        return self.positions % self.n_cols if self.n_cols else self.positions
+
+
+def cell_rows(capture_id, engine, barcodes, entries):
+    """cells.pileup rows: one per distinct barcode of the engine's barcode file, at
+    its first column, with the counts of every column that names it. Without
+    entries (a matrix could not be read) the counts are empty and the rows say
+    unreadable. A barcode with no entry has zeros."""
+    n = len(barcodes)
+    col_name = "cellsnp_col" if engine == "cellsnp" else "vartrix_col"
+    frame = pd.DataFrame({"barcode": barcodes, col_name: np.arange(1, n + 1, dtype=np.int64)})
+    counts = []
+    if entries is not None:
+        col = entries.col
+        has_ref, has_alt = entries.ref > 0, entries.alt > 0
+
+        def sites(mask=None):
+            return np.bincount(col if mask is None else col[mask], minlength=n)
+
+        def umis(values):
+            return np.rint(np.bincount(col, weights=values, minlength=n)).astype(np.int64)
+
+        found = {"n_sites_entry": sites(), "n_sites_ref": sites(has_ref),
+                 "n_sites_alt": sites(has_alt), "n_sites_both": sites(has_ref & has_alt),
+                 "n_sites_either": sites(has_ref | has_alt),
+                 "n_umi_ref": umis(entries.ref), "n_umi_alt": umis(entries.alt)}
+        if entries.other is not None:
+            found["n_sites_other_only"] = sites((entries.other > 0) & ~has_ref & ~has_alt)
+            found["n_umi_other"] = umis(entries.other)
+        else:
+            found["n_zero_lines"] = sites(~has_ref & ~has_alt)
+        for c, v in found.items():
+            frame[c] = v
+        counts = list(found)
+    if frame["barcode"].duplicated().any():
+        frame = frame.groupby("barcode", sort=False, as_index=False).agg(
+            {col_name: "min", **{c: "sum" for c in counts}})
+    frame["capture_id"] = capture_id
+    frame["pileup_engine"] = engine
+    frame["counts_status"] = "counted" if entries is not None else "unreadable"
+    return frame.reindex(columns=CELL_COLUMNS)
+
+
 # --------------------------------------------------------------------------- #
 # The engines
 # --------------------------------------------------------------------------- #
@@ -280,14 +350,15 @@ def _failed(what, path):
 
 
 def cellsnp_rows(capture_id, files):
-    """The AD, DP and OTH rows of a cellSNP-lite pileup."""
+    """The AD, DP and OTH rows of a cellSNP-lite pileup, and its cell rows (None
+    when its site or barcode file could not be read)."""
     banners = {m: {"banner_raw": first_line(files[m.lower()])} for m in CELLSNP_MATRICES}
     try:
         info, n_rows = read_base_info(files["base"])
         barcodes = read_lines(files["samples"])
     except PARSE_ERRORS:
         _failed("the cellsnp site or barcode file", files["base"])
-        return [_row(capture_id, "cellsnp", m, **banners[m]) for m in CELLSNP_MATRICES]
+        return [_row(capture_id, "cellsnp", m, **banners[m]) for m in CELLSNP_MATRICES], None
     axes = {"n_rows_axis": n_rows, "n_cols_axis": len(barcodes),
             "n_cols_axis_repeated": n_repeated(barcodes)}
     mats = {}
@@ -312,18 +383,24 @@ def cellsnp_rows(capture_id, files):
                 status = "read_sibling_unreadable"
         rows.append(_row(capture_id, "cellsnp", m, status, **banners[m], **axes,
                          **mats[m].checks, **extra))
-    return rows
+    entries = None
+    if len(mats) == len(CELLSNP_MATRICES):
+        positions, (dp, ad, oth) = union_values([mats["DP"], mats["AD"], mats["OTH"]])
+        entries = Entries(positions, len(barcodes), np.maximum(dp - ad, 0), ad, oth)
+    return rows, cell_rows(capture_id, "cellsnp", barcodes, entries)
 
 
 def souporcell_rows(capture_id, files):
-    """The ref and alt rows of a vartrix pileup."""
+    """The ref and alt rows of a vartrix pileup, and its cell rows (None when its
+    site or barcode file could not be read)."""
     banners = {m: {"banner_raw": first_line(files[m])} for m in VARTRIX_MATRICES}
     try:
         n_rows = count_records(files["variants"])
         barcodes = read_lines(files["barcodes"])
     except PARSE_ERRORS:
         _failed("the souporcell site or barcode file", files["variants"])
-        return [_row(capture_id, "souporcell", m, **banners[m]) for m in VARTRIX_MATRICES]
+        return [_row(capture_id, "souporcell", m, **banners[m])
+                for m in VARTRIX_MATRICES], None
     axes = {"n_rows_axis": n_rows, "n_cols_axis": len(barcodes),
             "n_cols_axis_repeated": n_repeated(barcodes)}
     mats = {}
@@ -332,28 +409,31 @@ def souporcell_rows(capture_id, files):
             mats[m] = Matrix(files[m], n_rows, len(barcodes))
         except PARSE_ERRORS:
             _failed("souporcell " + m, files[m])
-    pair, status = {}, "read_sibling_unreadable"  # the pair's checks need both files
+    pair, status, entries = {}, "read_sibling_unreadable", None  # the pair needs both
     if len(mats) == 2:
-        _, (ref, alt) = union_values([mats["ref"], mats["alt"]])
+        positions, (ref, alt) = union_values([mats["ref"], mats["alt"]])
+        entries = Entries(positions, len(barcodes), ref, alt)
         pair = {"n_lines_unpaired": unpaired_lines(mats["ref"], mats["alt"]),
                 "n_zero_lines": int(np.count_nonzero((ref == 0) & (alt == 0)))}
         status = "read"
-    return [_row(capture_id, "souporcell", m, status, **banners[m], **axes,
+    rows = [_row(capture_id, "souporcell", m, status, **banners[m], **axes,
                  **mats[m].checks, **pair)
             if m in mats else _row(capture_id, "souporcell", m, **banners[m], **axes)
             for m in VARTRIX_MATRICES]
+    return rows, cell_rows(capture_id, "souporcell", barcodes, entries)
 
 
 def popscle_rows(capture_id, files):
     """The plp row of a popscle pileup: its droplet and SNP numbers against
-    pileup.cel.gz and pileup.var.gz, and those two files' own numbering."""
+    pileup.cel.gz and pileup.var.gz, and those two files' own numbering. popscle
+    has no cell rows: its allele codes are not read."""
     banner = {"banner_raw": first_line(files["plp"])}
     try:
         var, var_misnumbered = read_popscle_axis(files["var"], 1)
         cel, cel_misnumbered = read_popscle_axis(files["cel"], 2)
     except PARSE_ERRORS:
         _failed("the popscle site or droplet file", files["var"])
-        return [_row(capture_id, "popscle", "plp", **banner)]
+        return [_row(capture_id, "popscle", "plp", **banner)], None
     n_rows, n_cols = len(var), len(cel)
     barcodes = cel.iloc[:, 1].tolist()
     axes = {"n_rows_axis": n_rows, "n_cols_axis": n_cols,
@@ -380,7 +460,7 @@ def popscle_rows(capture_id, files):
                 keys.append(snps[-1] * n_cols + droplets[-1])
     except PARSE_ERRORS:
         _failed("popscle plp", files["plp"])
-        return [_row(capture_id, "popscle", "plp", **banner, **axes)]
+        return [_row(capture_id, "popscle", "plp", **banner, **axes)], None
     key = np.sort(np.concatenate(keys)) if keys else np.zeros(0, dtype=np.int64)
     snp = np.concatenate(snps) if snps else key
     droplet = np.concatenate(droplets) if droplets else key
@@ -389,7 +469,7 @@ def popscle_rows(capture_id, files):
                  n_entries_row_out_of_range=row_oor, n_entries_col_out_of_range=col_oor,
                  n_entries_repeated=int(np.count_nonzero(key[1:] == key[:-1])),
                  n_rows_with_entry=_n_distinct(snp + 1, n_rows),
-                 n_cols_with_entry=_n_distinct(droplet + 1, n_cols))]
+                 n_cols_with_entry=_n_distinct(droplet + 1, n_cols))], None
 
 
 ENGINES = [  # (name, input names after the engine prefix, reader)
@@ -402,19 +482,26 @@ ENGINES = [  # (name, input names after the engine prefix, reader)
 def collect(capture_id, inputs, outputs):
     """Write each barcode set's tables from the engines whose inputs are given."""
     for prefix in SETS:
-        if prefix + "matrices" not in outputs:
+        wanted = {u: outputs[prefix + u] for u in ["matrices", "cells"] if prefix + u in outputs}
+        if not wanted:
             continue
-        rows = []
+        rows, cells = [], []
         for engine, names, reader in ENGINES:
             files = {n: inputs.get(prefix + engine + "_" + n) for n in names}
             if not all(files.values()):
                 continue
             t0 = time.time()
-            rows += reader(capture_id, files)
+            engine_rows, engine_cells = reader(capture_id, files)
+            rows += engine_rows
+            if engine_cells is not None:
+                cells.append(engine_cells)
             log.info("%s%s read in %.1f s", prefix or "cells_", engine, time.time() - t0)
-        table = pd.DataFrame(rows, columns=MATRIX_COLUMNS)
-        n = qc_io.write_table(table, outputs[prefix + "matrices"])
-        log.info("wrote %s (%d rows)", outputs[prefix + "matrices"], n)
+        tables = {"matrices": pd.DataFrame(rows, columns=MATRIX_COLUMNS),
+                  "cells": pd.concat(cells, ignore_index=True) if cells
+                  else pd.DataFrame(columns=CELL_COLUMNS)}
+        for unit, path in wanted.items():
+            n = qc_io.write_table(tables[unit], path)
+            log.info("wrote %s (%d rows)", path, n)
 
 
 def _pairs(items):
