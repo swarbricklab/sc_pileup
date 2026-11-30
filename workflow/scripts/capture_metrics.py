@@ -131,11 +131,13 @@ if snakemake.params.empties:
 df = (pd.DataFrame(rows, columns=cols)
       .sort_values(["engine", "barcode_set"]).reset_index(drop=True))
 # nullable Int64 so counts render as integers (not "3828.0") even when other
-# engines leave the cell blank
+# engines leave the cell blank. to_numeric first: a column that every engine
+# of the run leaves blank (total_other without cellsnp) holds only None, has
+# object dtype and cannot be rounded.
 INT_COLS = ["n_cells", "n_sites", "n_sites_covered", "n_cells_covered",
             "total_depth", "total_alt", "total_other"]
 for c in INT_COLS:
-    df[c] = df[c].round().astype("Int64")
+    df[c] = pd.to_numeric(df[c]).round().astype("Int64")
 # round floats for cross-platform-stable, churn-free CSV
 for c in FLOAT_COLS:
     df[c] = pd.to_numeric(df[c]).round(6)

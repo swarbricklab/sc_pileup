@@ -557,6 +557,67 @@ def test_qc_empties_row(w):
 
 
 # --------------------------------------------------------------------------- #
+# #33 QC metrics when every engine of the run leaves a column blank
+# --------------------------------------------------------------------------- #
+METRICS_HEADER = ",".join(OLD_METRIC_COLS[:3] + ["barcode_set"] + OLD_METRIC_COLS[3:])
+# vartrix's matrices as (site, cell, REF, ALT) entries on 3 sites x 2 cells:
+# site 1 in cell 1 (REF 2, ALT 1), site 2 in cell 2 (REF 1, ALT 1), and a
+# REF 0, ALT 0 line for site 3 in cell 1.
+VARTRIX_3X2 = (3, 2, [(1, 1, 2, 1), (2, 2, 1, 1), (3, 1, 0, 0)])
+
+
+def _engine_outputs_workdir(w, engine, vartrix=VARTRIX_3X2):
+    """A capture whose `engine` outputs are already on disk, written after the
+    rule inputs, so a run of the QC targets plans only the QC rules (the unit
+    environment has neither vartrix nor popscle). popscle: 2 cells, 3 sites."""
+    for f in ["pileup.bam", "pileup.bam.bai", "barcodes.tsv.gz", "sites.vcf.gz", "genome.fa"]:
+        w.path(f).touch()
+    w.write_captures([dict(capture_id="cap1", platform="short", bam=w.path("pileup.bam"),
+                           barcodes=w.path("barcodes.tsv.gz"))],
+                     ["capture_id", "platform", "bam", "barcodes"])
+    d = w.out / engine / "short/cap1"
+    d.mkdir(parents=True)
+    if engine == "souporcell":
+        n_sites, n_cells, entries = vartrix
+        for name, k in [("ref.mtx", 2), ("alt.mtx", 3)]:
+            (d / name).write_text("%%MatrixMarket matrix coordinate real general\n"
+                                  f"% written by sprs\n{n_sites} {n_cells} {len(entries)}\n"
+                                  + "".join(f"{e[0]} {e[1]} {e[k]}\n" for e in entries))
+        (d / "barcodes.tsv").write_text("".join(f"C{i}-1\n" for i in range(n_cells)))
+        (d / "variants.vcf").write_text("##fileformat=VCFv4.2\n")
+    else:
+        with gzip.open(d / "pileup.cel.gz", "wt") as fh:
+            fh.write("#DROPLET_ID\tBARCODE\tNUM.READ\tNUM.UMI\tNUM.UMIwSNP\tNUM.SNP\n"
+                     "0\tC0-1\t5\t5\t2\t2\n1\tC1-1\t4\t4\t1\t1\n")
+        with gzip.open(d / "pileup.var.gz", "wt") as fh:
+            fh.write("#SNP_ID\tCHROM\tPOS\tREF\tALT\tAF\n"
+                     + "".join(f"{i}\tchrT\t{100 + i}\tA\tG\t0.5\n" for i in range(3)))
+    w.write_config({"engines": [engine], "qc": True})
+
+
+def _single_engine_metrics(w, engine):
+    """The lines of the capture's and the cohort's metrics CSV."""
+    _engine_outputs_workdir(w, engine)
+    w.snakemake([w.out / "qc/cohort_metrics.csv"])
+    return [(w.out / f).read_text().splitlines()
+            for f in ["qc/short/cap1.metrics.csv", "qc/cohort_metrics.csv"]]
+
+
+def test_qc_souporcell_only(w):
+    # Only cellsnp fills total_other, so it is blank in every row of the run.
+    want = [METRICS_HEADER, "cap1,short,souporcell,cells,2,3,2,2,5,2,,0.4,2.5"]
+    for lines in _single_engine_metrics(w, "souporcell"):
+        assert lines == want, lines
+
+
+def test_qc_popscle_only(w):
+    # popscle fills n_cells and n_sites only.
+    want = [METRICS_HEADER, "cap1,short,popscle,cells,2,3,,,,,,,"]
+    for lines in _single_engine_metrics(w, "popscle"):
+        assert lines == want, lines
+
+
+# --------------------------------------------------------------------------- #
 # souporcell covered-variant scan (scripts/covered_variants.sh)
 # --------------------------------------------------------------------------- #
 # data/scan_reads.sam gives chrT these read depths (0 everywhere else):
