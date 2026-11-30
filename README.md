@@ -267,6 +267,39 @@ python .tests/unit/test_workflow.py            # all
 python .tests/unit/test_workflow.py somatic    # tests whose name matches
 ```
 
+Three of them keep a later change from running a pileup again on a finished
+capture. They build a fabricated finished tree of all three engines whose sheet
+and config give the inputs as relative paths, with the BAM, the panel and the
+barcode list as links into a cache folder, as a consumer's tree has them.
+
+- On that tree, a dry run may plan only the QC rules (`QC_ALLOWED_RULES` in
+  `.tests/unit/test_workflow.py`). A QC rule that is off by default also needs
+  a config that switches it on in this test.
+- Every other rule, by its text, and every file under `workflow/scripts/` or
+  `tools/` that such a rule runs or reads, by its bytes, must match its digest
+  in `.tests/unit/heavy_rules.tsv`.
+- What Snakemake records of those rules' jobs after `snakemake --touch` under
+  five configs must match its digest there too: each output's params, input
+  files, shell command and container image, threads and resources left out,
+  with the bytes of each repository file a job takes as an input. One config is
+  the shipped `config/config.yaml` with only its paths filled in. Snakemake
+  compares the params, input files and image of such a record with the current
+  ones to decide whether to run a job again.
+
+The fabricated outputs are newer than every checked-out file and the tree holds
+no records, so the dry run cannot see a script that a checkout makes newer than
+a consumer's outputs, or a changed param, input set or image. The digests stand
+in for them. Snakemake also records each rule's code, which is Python bytecode
+and differs between Python versions, so the rules' text is digested in its
+place. A rule's digest ignores
+comments outside its strings and changes of layout. Any other edit to its text
+changes it, a log path included, although Snakemake runs nothing again for a log
+path, threads or resources. The tests read the dry-run table and the record
+files of Snakemake 7.32.4, so an upgrade can change every row. Update a row only
+in a change that is meant to touch that rule, and say so in its pull request
+(`python .tests/unit/test_workflow.py --heavy-rules` prints the rows as they are
+now).
+
 ## Validation
 
 The test above proves **determinism**. Separately, the pileup is validated for

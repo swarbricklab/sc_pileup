@@ -8,17 +8,25 @@ htslib (htsfile, bgzip), cellsnp-lite, pandas, pyyaml. bedtools is optional:
 without it the old-pipe comparison of the covered-variant scan is skipped.
 
 Usage (from the repo root):
-    python .tests/unit/test_workflow.py            # all tests
-    python .tests/unit/test_workflow.py somatic    # tests whose name matches
+    python .tests/unit/test_workflow.py               # all tests
+    python .tests/unit/test_workflow.py somatic       # tests whose name matches
+    python .tests/unit/test_workflow.py --heavy-rules # heavy_rules.tsv's rows as
+                                                      # the source gives them now
 """
+import base64
 import copy
 import gzip
+import hashlib
+import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import tokenize
 import traceback
 from pathlib import Path
 
@@ -28,6 +36,7 @@ REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
 BASE_CONFIG = yaml.safe_load((HERE / "config.yaml").read_text())
+HEAVY_RULES_TSV = HERE / "heavy_rules.tsv"
 
 
 # --------------------------------------------------------------------------- #
@@ -124,6 +133,1043 @@ def read_tsv(path):
 def vcf_ids(path):
     with gzip.open(path, "rt") as fh:
         return [ln.split("\t")[2] for ln in fh if not ln.startswith("#")]
+
+
+# --------------------------------------------------------------------------- #
+# A finished tree of all three engines (fake_pileup), and the guard that keeps a
+# later change from running a pileup again on a finished capture
+# --------------------------------------------------------------------------- #
+# A tiny panel with sample columns, and the outputs of all three engines and of
+# the empty-droplet selection for it, so a collector can be tested without
+# vartrix or popscle (CI has neither). One capture, `cap1`, platform `short`.
+#
+# panel_record_idx is the 1-based position of a record in FAKE_PANEL. The
+# sample names are digits with a leading zero, so a reader that turns an id
+# into a number loses them.
+FAKE_SAMPLES = ["0101", "0102", "0103"]
+FAKE_CONTIGS = {"chr1": 1000, "chr2": 1000}
+FAKE_PANEL = [  # (ID, CHROM, POS, REF, ALT, genotypes of FAKE_SAMPLES)
+    ("poly", "chr1", 100, "A", "G", ["0/0", "0/1", "1/1"]),       # 1 polymorphic
+    ("pos_g", "chr1", 200, "C", "G", ["0/1", "0/0", "0/0"]),      # 2 a position with
+    ("pos_t", "chr1", 200, "C", "T", ["0/0", "0/1", "0/0"]),      # 3   two records
+    ("multi", "chr1", 300, "G", "A,T", ["0/1", "0/2", "1/2"]),    # 4 two ALT
+    ("twin_a", "chr1", 400, "T", "C", ["0/1", "0/0", "0/0"]),     # 5 one allele written
+    ("twin_b", "chr1", 400, "T", "C", ["0/0", "0/1", "0/0"]),     # 6   twice, other GTs
+    ("hom_ref", "chr1", 500, "A", "C", ["0/0", "0/0", "0/0"]),    # 7 all 0/0
+    ("het", "chr2", 100, "G", "A", ["0/1", "0/1", "0/1"]),        # 8 all 0/1
+    ("hom_alt", "chr2", 200, "C", "T", ["1/1", "1/1", "1/1"]),    # 9 all 1/1
+    ("missing", "chr2", 300, "A", "G", ["0/1", "./.", "0/0"]),    # 10 a missing GT
+    ("oth_only", "chr2", 400, "T", "A", ["0/0", "0/1", "0/0"]),   # 11 other bases only
+    ("del", "chr2", 500, "GAT", "G", ["0/1", "0/0", "0/0"]),      # 12 a deletion
+]
+# The cell barcodes in the capture's list (barcodes.tsv.gz), in its order. The
+# engines' column orders differ as on real outputs: cellsnp and popscle sort the
+# barcodes, souporcell keeps this order.
+FAKE_CELLS = ["CCCC-1", "AAAA-1", "TTTT-1", "GGGG-1"]
+# Molecules (REF, ALT, other-base UMIs) per (panel_record_idx, barcode), the same
+# for every engine that stores the record. A molecule at a position counts at
+# every record there: the G read at chr1:200 is ALT for record 2 and other for
+# record 3, and the twin records 5 and 6 count the same molecule.
+FAKE_UMIS = {
+    (1, "AAAA-1"): (1, 0, 0), (1, "CCCC-1"): (0, 2, 0), (1, "GGGG-1"): (1, 1, 0),
+    (2, "AAAA-1"): (0, 1, 0), (2, "CCCC-1"): (1, 0, 0),
+    (3, "AAAA-1"): (0, 0, 1), (3, "CCCC-1"): (1, 0, 0),
+    (5, "TTTT-1"): (0, 1, 0), (6, "TTTT-1"): (0, 1, 0),
+    (7, "AAAA-1"): (2, 0, 0), (7, "GGGG-1"): (0, 1, 0),
+    (8, "AAAA-1"): (1, 1, 0), (8, "TTTT-1"): (0, 1, 0),
+    (9, "CCCC-1"): (0, 1, 0), (9, "GGGG-1"): (1, 0, 0), (9, "TTTT-1"): (0, 0, 1),
+    (10, "TTTT-1"): (1, 0, 0),
+    (11, "AAAA-1"): (0, 0, 1),
+    (12, "AAAA-1"): (0, 0, 1), (12, "CCCC-1"): (1, 0, 0),
+}
+# The records each engine stores, in its row order.
+#  cellsnp: records with one REF base and one ALT base and a molecule; record
+#    11 is a row with other-base counts only (DP 0).
+#  souporcell (variants.vcf, the scan's output): records 10 and 11 fall outside
+#    the depth range; the deletion is written twice (two in-range runs among
+#    its tested positions); the two-ALT record has a row and no entry, since
+#    vartrix skips multi-allelic records. An entry with REF 0 and ALT 0 (other
+#    bases only) is a vartrix zero line: four of them (records 3 and 9, and
+#    the deletion's two rows).
+#  popscle (pileup.var.gz): neither the two-ALT record nor the deletion.
+FAKE_CELLSNP_RECORDS = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]
+FAKE_SCAN_RECORDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 12]
+FAKE_POPSCLE_RECORDS = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]
+# Empty droplets: the barcodes of the unit raw matrix (data/raw_matrix) outside
+# FAKE_CELLS whose UMI total is in FAKE_UMI_WINDOW, and their molecules.
+# FAKE_UMI_WINDOW is select_empty_barcodes' own default. FAKE_CONFIG gives
+# params.empties without umi_window, so a default added in the schema for it
+# reaches the job, as it would with a consumer's config that leaves it out (the
+# schema fills a default only inside a block the config has).
+FAKE_UMI_WINDOW = [10, 100]
+FAKE_EMPTY_UMIS = {(1, "ACAC-1"): (1, 0, 0), (7, "CACA-1"): (0, 1, 0),
+                   (8, "ATAT-1"): (0, 0, 1)}
+FAKE_EMPTY_RECORDS = [1, 7, 8]
+# The panel is given relative to the working folder, as a consumer's config
+# gives it (Snakemake runs with --directory w.root).
+FAKE_CONFIG = {
+    "deps": {"sites_vcf": "sites.vcf.gz"},
+    "engines": ["cellsnp", "popscle", "souporcell"],
+    "barcode_sets": ["cells", "empties"],
+    "qc": True,
+    "params": {"empties": {}, "souporcell": {"min_cov": 2}},
+}
+
+
+def write_fake_config(w, overrides=None):
+    """w's config: the unit base config, FAKE_CONFIG, then `overrides`."""
+    return w.write_config(deep_update(copy.deepcopy(FAKE_CONFIG), overrides or {}))
+
+
+def _gz(path, text):
+    """gzip with mtime 0 and no name in the header, as the module writes."""
+    with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb",
+                                                 fileobj=raw, mtime=0) as gz:
+        gz.write(text.encode())
+
+
+def _bgzip(path, text):
+    """BGZF, as cellSNP-lite writes its base VCF (htslib's bgzip)."""
+    with open(path, "wb") as fh:
+        subprocess.run(["bgzip", "-c"], input=text.encode(), stdout=fh, check=True)
+
+
+def _vcf_line(rec):
+    rid, chrom, pos, ref, alt, gts = FAKE_PANEL[rec - 1]
+    return "\t".join([chrom, str(pos), rid, ref, alt, ".", "PASS", ".", "GT"] + gts)
+
+
+def _vcf_header():
+    return ("##fileformat=VCFv4.2\n"
+            + "".join(f"##contig=<ID={c},length={n}>\n" for c, n in FAKE_CONTIGS.items())
+            + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            + "\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER",
+                         "INFO", "FORMAT"] + FAKE_SAMPLES) + "\n")
+
+
+def _mtx_text(field, n_rows, n_cols, entries, sep, comment):
+    lines = [f"%%MatrixMarket matrix coordinate {field} general", comment,
+             sep.join(str(x) for x in (n_rows, n_cols, len(entries)))]
+    lines += [sep.join(str(x) for x in e) for e in entries]
+    return "\n".join(lines) + "\n"
+
+
+def _mtx_read(path):
+    """(n_rows, n_cols, [(row, col, value)]) of a small MatrixMarket file."""
+    lines = [ln for ln in Path(path).read_text().splitlines() if not ln.startswith("%")]
+    n_rows, n_cols, _ = (int(x) for x in lines[0].split())
+    return n_rows, n_cols, [tuple(int(float(x)) for x in ln.split()) for ln in lines[1:]]
+
+
+def _fake_cellsnp(d, records, barcodes, umis):
+    """cellSNP-lite's five files: rows are `records`, columns sorted barcodes."""
+    d.mkdir(parents=True, exist_ok=True)
+    cols = sorted(barcodes)
+    ad, dp, oth, base = [], [], [], []
+    for r, rec in enumerate(records, 1):
+        n_ad = n_dp = n_oth = 0
+        for c, bc in enumerate(cols, 1):
+            ref, alt, other = umis.get((rec, bc), (0, 0, 0))
+            if ref + alt:
+                dp.append((r, c, ref + alt))
+            if alt:
+                ad.append((r, c, alt))
+            if other:
+                oth.append((r, c, other))
+            n_ad, n_dp, n_oth = n_ad + alt, n_dp + ref + alt, n_oth + other
+        _, chrom, pos, ref_b, alt_b, _ = FAKE_PANEL[rec - 1]
+        base.append(f"{chrom}\t{pos}\t.\t{ref_b}\t{alt_b}\t.\tPASS\t"
+                    f"AD={n_ad};DP={n_dp};OTH={n_oth}\n")
+    _bgzip(d / "cellSNP.base.vcf.gz", "##fileformat=VCFv4.2\n"
+           "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" + "".join(base))
+    (d / "cellSNP.samples.tsv").write_text("".join(b + "\n" for b in cols))
+    for name, entries in [("AD", ad), ("DP", dp), ("OTH", oth)]:
+        (d / f"cellSNP.tag.{name}.mtx").write_text(
+            _mtx_text("integer", len(records), len(cols), entries, "\t", "%"))
+
+
+def _fake_souporcell(d):
+    """vartrix's matrices with their barcodes and variants.vcf."""
+    d.mkdir(parents=True, exist_ok=True)
+    entries = []
+    for r, rec in enumerate(FAKE_SCAN_RECORDS, 1):
+        if "," in FAKE_PANEL[rec - 1][4]:
+            continue
+        for c, bc in enumerate(FAKE_CELLS, 1):
+            if (rec, bc) in FAKE_UMIS:
+                ref, alt, _ = FAKE_UMIS[(rec, bc)]
+                entries.append((r, c, ref, alt))
+    for name, i in [("ref", 2), ("alt", 3)]:
+        (d / f"{name}.mtx").write_text(_mtx_text(
+            "real", len(FAKE_SCAN_RECORDS), len(FAKE_CELLS),
+            [(e[0], e[1], e[i]) for e in entries], " ", "% written by sprs"))
+    (d / "barcodes.tsv").write_text("".join(b + "\n" for b in FAKE_CELLS))
+    (d / "variants.vcf").write_text(
+        _vcf_header() + "".join(_vcf_line(rec) + "\n" for rec in FAKE_SCAN_RECORDS))
+
+
+def _fake_popscle(d):
+    """dsc-pileup's merged files, shaped like the module's: droplets numbered from
+    0 in barcode order, SNP ids from 0 in panel order, the headers and column
+    counts of the real files. Made up, since no test reads them yet: the row
+    order of pileup.plp.gz (by SNP, then droplet; the real file keeps popscle's
+    own order), its allele codes (0 REF, 1 ALT, 2 other) and base qualities,
+    NUM.READ and NUM.UMI in pileup.cel.gz, and every column of pileup.umi.gz
+    after the droplet id."""
+    d.mkdir(parents=True, exist_ok=True)
+    droplets = sorted(FAKE_CELLS)
+    var, plp, umi = [], [], []
+    per_droplet = {bc: [0, 0] for bc in droplets}  # UMIs at SNPs, SNPs
+    for s, rec in enumerate(FAKE_POPSCLE_RECORDS):
+        _, chrom, pos, ref, alt, gts = FAKE_PANEL[rec - 1]
+        alleles = [a for g in gts for a in g.split("/") if a != "."]
+        var.append(f"{s}\t{chrom}\t{pos}\t{ref}\t{alt}\t"
+                   f"{alleles.count('1') / len(alleles):.5f}\n")
+        for i, bc in enumerate(droplets):
+            if (rec, bc) not in FAKE_UMIS:
+                continue
+            n_ref, n_alt, n_oth = FAKE_UMIS[(rec, bc)]
+            codes = "0" * n_ref + "1" * n_alt + "2" * n_oth
+            plp.append(f"{i}\t{s}\t{codes}\t{'F' * len(codes)}\n")
+            for k in range(len(codes)):
+                umi.append(f"{i}\tU{s:03d}{k:03d}\t1\t0\t{chrom}:{pos}:1:+\n")
+            per_droplet[bc][0] += len(codes)
+            per_droplet[bc][1] += 1
+    cel = [f"{i}\t{bc}\t{per_droplet[bc][0] + 15}\t{per_droplet[bc][0] + 10}\t"
+           f"{per_droplet[bc][0]}\t{per_droplet[bc][1]}\n" for i, bc in enumerate(droplets)]
+    _gz(d / "pileup.cel.gz", "#DROPLET_ID\tBARCODE\tNUM.READ\tNUM.UMI\tNUM.UMIwSNP\t"
+        "NUM.SNP\n" + "".join(cel))
+    _gz(d / "pileup.var.gz", "#SNP_ID\tCHROM\tPOS\tREF\tALT\tAF\n" + "".join(var))
+    _gz(d / "pileup.plp.gz", "#DROPLET_ID\tSNP_ID\tALLELES\tBASEQS\n" + "".join(plp))
+    _gz(d / "pileup.umi.gz", "".join(umi))
+
+
+def _fake_selection(d, raw_totals):
+    """select_empty_barcodes' two files, as the script would write them."""
+    import numpy as np
+    import pandas as pd
+    lo, hi = FAKE_UMI_WINDOW
+    in_window = {b: n for b, n in raw_totals.items() if lo <= n <= hi}
+    selected = sorted(b for b in in_window if b not in FAKE_CELLS)
+    assert selected == sorted({b for _, b in FAKE_EMPTY_UMIS}), selected
+    umis = np.array([raw_totals[b] for b in selected])
+    q = np.quantile(umis, [0.05, 0.25, 0.5, 0.75, 0.95])
+    d.mkdir(parents=True, exist_ok=True)
+    _gz(d / "barcodes.tsv.gz", "".join(b + "\n" for b in selected))
+    summary = pd.DataFrame([{
+        "capture_id": "cap1", "umi_window_min": lo, "umi_window_max": hi,
+        "n_raw_barcodes": len(raw_totals), "n_cell_barcodes": len(FAKE_CELLS),
+        "n_cell_barcodes_in_window": sum(b in FAKE_CELLS for b in in_window),
+        "n_selected": len(selected), "total_umis_selected": int(umis.sum()),
+        "umi_q05": q[0], "umi_q25": q[1], "umi_median": q[2], "umi_q75": q[3],
+        "umi_q95": q[4]}])
+    for c in ["umi_q05", "umi_q25", "umi_median", "umi_q75", "umi_q95"]:
+        summary[c] = summary[c].round(3)
+    summary.to_csv(d / "summary.csv", index=False, lineterminator="\n")
+
+
+def _fake_genome(w):
+    """chr1 and chr2 with the panel's REF bases in place, and a .fai."""
+    seqs = {c: list(("ACGT" * n)[:n]) for c, n in FAKE_CONTIGS.items()}
+    for _, chrom, pos, ref, _, _ in FAKE_PANEL:
+        seqs[chrom][pos - 1:pos - 1 + len(ref)] = list(ref)
+    fasta, fai, offset = "", "", 0
+    for chrom, seq in seqs.items():
+        head = ">" + chrom + "\n"
+        body = "".join("".join(seq[i:i + 60]) + "\n" for i in range(0, len(seq), 60))
+        fai += f"{chrom}\t{len(seq)}\t{offset + len(head)}\t60\t61\n"
+        fasta += head + body
+        offset += len(head) + len(body)
+    w.path("genome.fa").write_text(fasta)
+    w.path("genome.fa.fai").write_text(fai)
+
+
+FAKE_CAPTURE_COLUMNS = ["capture_id", "platform", "bam", "barcodes", "raw_matrix"]
+# Inputs that a DVC checkout leaves as links into its cache, outside the results.
+FAKE_LINKED_INPUTS = ["pileup.bam", "pileup.bam.bai", "sites.vcf.gz", "sites.vcf.gz.csi",
+                      "barcodes.tsv.gz"]
+# The log files a finished run of FAKE_CONFIG keeps beside the engine outputs,
+# per rule, with {chrom} for each of popscle's chromosomes. Their content is made
+# up and says so; no rule reads them yet.
+FAKE_LOGS = {
+    "cellsnp_pileup": "cellsnp/short/cap1.log",
+    "cellsnp_pileup_empties": "empties/cellsnp/short/cap1.log",
+    "select_empty_barcodes": "empties/selection/cap1.log",
+    "souporcell_covered_variants": "souporcell/short/cap1/covered_variants.log",
+    "souporcell_vartrix": "souporcell/short/cap1/vartrix.log",
+    "split_bam_by_chromosome": "popscle/short/cap1/split_bam_{chrom}.log",
+    "split_vcf_by_chromosome": "popscle/short/cap1/split_vcf_{chrom}.log",
+    "dsc_pileup_by_chromosome": "popscle/short/cap1/dsc_pileup_{chrom}.log",
+    "wrangle_plp_by_chromosome": "popscle/short/cap1/wrangle_plp_{chrom}.log",
+    "wrangle_umi_by_chromosome": "popscle/short/cap1/wrangle_umi_{chrom}.log",
+    "merge_cel": "popscle/short/cap1/merge_cel.log",
+    "merge_var": "popscle/short/cap1/merge_var.log",
+    "merge_plp": "popscle/short/cap1/merge_plp.log",
+    "merge_umi": "popscle/short/cap1/merge_umi.log",
+}
+FAKE_POPSCLE_CHROMS = ["chr" + str(i) for i in range(1, 23)]  # popscle.smk's list
+
+
+def fake_capture(w, capture_id="cap1", platform="short"):
+    """A captures.csv row for the fabricated inputs, with paths relative to
+    w.root (Snakemake runs there), as a consumer's sheet gives them."""
+    return dict(capture_id=capture_id, platform=platform, bam="pileup.bam",
+                barcodes="barcodes.tsv.gz", raw_matrix="raw_feature_bc_matrix")
+
+
+def _link_into_cache(w, names):
+    """Move each file into w/cache/<md5[:2]>/<md5[2:]>, named by its content as
+    DVC names an object, and leave a symbolic link in its place."""
+    for name in names:
+        p = w.path(name)
+        md5 = hashlib.md5(p.read_bytes()).hexdigest()
+        obj = w.path("cache") / md5[:2] / md5[2:]
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        p.rename(obj)
+        p.symlink_to(obj)
+
+
+def fake_pileup(w, overrides=None):
+    """A finished tree for one capture (cap1, short): the inputs (panel VCF,
+    header-only BAM, barcode list, raw matrix, genome), the kept outputs of
+    every engine and of the empty-droplet selection, with no temp() file, and
+    the engines' log files, as a finished run leaves them. The sheet and the
+    config give the inputs relative to w.root, and the BAM, the panel and the
+    barcode list are links into a cache folder outside the results, as a DVC
+    checkout leaves them. The config is FAKE_CONFIG plus `overrides`. File
+    times are ordered as a run leaves them (inputs, then the selection and the
+    remapped BAM, then the engine outputs), so a dry run plans only rules whose
+    outputs are absent. Needs bcftools, samtools and bgzip. Returns the folders."""
+    raw = w.path("raw_feature_bc_matrix")
+    raw.mkdir()
+    for f in ["matrix.mtx", "barcodes.tsv", "features.tsv"]:
+        sh(f"gzip -c {DATA / 'raw_matrix' / f} > {raw / (f + '.gz')}")
+    raw_totals = dict(RAW_GEX_TOTALS)
+    src = w.path("panel.vcf")
+    src.write_text(_vcf_header() + "".join(_vcf_line(i) + "\n"
+                                           for i in range(1, len(FAKE_PANEL) + 1)))
+    w.bgzip_vcf(src, "sites.vcf.gz")
+    w.path("header.sam").write_text(
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        + "".join(f"@SQ\tSN:{c}\tLN:{n}\n" for c, n in FAKE_CONTIGS.items()))
+    sh(f"samtools view -b -o {w.path('pileup.bam')} {w.path('header.sam')}"
+       f" && samtools index {w.path('pileup.bam')}")
+    _gz(w.path("barcodes.tsv.gz"), "".join(b + "\n" for b in FAKE_CELLS))
+    _link_into_cache(w, FAKE_LINKED_INPUTS)
+    _fake_genome(w)
+    w.write_captures([fake_capture(w)], FAKE_CAPTURE_COLUMNS)
+    write_fake_config(w, overrides)
+    inputs = list(w.root.rglob("*"))  # files and folders (raw_matrix is a folder)
+
+    dirs = {
+        "cellsnp": w.out / "cellsnp/short/cap1",
+        "souporcell": w.out / "souporcell/short/cap1",
+        "popscle": w.out / "popscle/short/cap1",
+        "empties_cellsnp": w.out / "empties/cellsnp/short/cap1",
+        "empties_selection": w.out / "empties/selection/cap1",
+    }
+    _fake_selection(dirs["empties_selection"], raw_totals)
+    remap = dirs["souporcell"] / "remap"
+    remap.mkdir(parents=True)
+    shutil.copy(w.path("pileup.bam"), remap / "minimap_tagged_sorted.bam")
+    shutil.copy(w.path("pileup.bam.bai"), remap / "minimap_tagged_sorted.bam.bai")
+    middle = [p for p in dirs["empties_selection"].iterdir()] + list(remap.iterdir())
+    _fake_cellsnp(dirs["cellsnp"], FAKE_CELLSNP_RECORDS, FAKE_CELLS, FAKE_UMIS)
+    _fake_cellsnp(dirs["empties_cellsnp"], FAKE_EMPTY_RECORDS,
+                  [b for _, b in FAKE_EMPTY_UMIS], FAKE_EMPTY_UMIS)
+    _fake_souporcell(dirs["souporcell"])
+    _fake_popscle(dirs["popscle"])
+    for rule, log in FAKE_LOGS.items():
+        for chrom in FAKE_POPSCLE_CHROMS if "{chrom}" in log else [None]:
+            p = w.logs / log.replace("{chrom}", chrom or "")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"made up by fake_pileup in the unit tests; not a log of {rule}\n")
+    now = time.time()
+    for p in list(w.out.rglob("*")) + list(w.logs.rglob("*")):
+        if p.is_file():
+            os.utime(p, (now - 1, now - 1))
+    for p in middle:
+        os.utime(p, (now - 2, now - 2))
+    for p in inputs:
+        os.utime(p, (now - 3600, now - 3600))
+    return dirs
+
+
+# --- The pileup rerun guard ------------------------------------------------------
+# On a finished tree, Snakemake 7.32.4 plans a job again when another job needs
+# one of its outputs that is missing, when an input or the script it runs is
+# newer than its outputs, or, where it recorded the run, when its params, its
+# set of input files, its code or its container image changed. A pileup job
+# planned again re-piles the capture, and the popscle per-chromosome files are
+# temporary, so a merge step planned again re-runs every dsc-pileup job. Three
+# tests keep a change from doing that by accident:
+#   a. on a fabricated finished tree, a dry run plans only QC_ALLOWED_RULES;
+#   b. every rule outside QC_ALLOWED_RULES, by its text, and every file under
+#      workflow/scripts/ or tools/ that such a rule runs or reads, by its bytes,
+#      match their digests in heavy_rules.tsv, and each of those rules has a row;
+#   c. what Snakemake records of those rules' jobs on the fabricated tree, after
+#      `snakemake --touch` under each config of GUARD_VARIANTS (each output's
+#      params, input files, shell command and container image, with the bytes
+#      of every repository file a job takes as an input), matches their digest
+#      there as well. The params, input and container triggers compare these
+#      records.
+# What (a) cannot see: the fabricated outputs are newer than every checked-out
+# file, so a script or input that a checkout makes newer than a consumer's
+# outputs goes unseen, and the tree holds no Snakemake records, so the params,
+# input-set, recorded-code and container triggers cannot fire on it. Both show
+# only on a tree with real file times and Snakemake's own records, such as a
+# fixture run at the base commit checked out at the change. (b) and (c) stand
+# in for them by digest. (c) leaves out the recorded code, which is Python
+# bytecode and differs between Python versions, and (b) digests the rules' text
+# and their scripts in its place.
+# (a) reads the "Job stats" table that Snakemake 7.32.4 prints and (c) the
+# record files it writes under .snakemake/metadata/, so a Snakemake upgrade can
+# change what both see, and the rows are then recorded again.
+#
+# Rules a dry run may plan on a finished tree: the target rule and the QC rules,
+# which read kept outputs only. A new QC rule is added here. A QC rule that is
+# off by default is not in the plan of FAKE_CONFIG, so the change that adds it
+# also runs (a) with a config that switches it on.
+QC_ALLOWED_RULES = {
+    "all",  # the target rule: planned whenever another rule is
+    "capture_metrics",
+    "cohort_metrics",
+}
+HEAVY_ROW_ADVICE = (
+    "Update a row only in a change that is meant to touch that rule, and say so in "
+    "its pull request; print the rows as they are now with "
+    "`python .tests/unit/test_workflow.py --heavy-rules`.")
+
+
+def planned_rules(w, snakefile=None, targets=()):
+    """({rule: jobs}, dry-run output) for a dry run in w with Snakemake's
+    default rerun triggers."""
+    cmd = ["snakemake", "--snakefile", str(snakefile or REPO / "workflow/Snakefile"),
+           "--configfile", str(w.path("config.yaml")),
+           "--workflow-profile", str(w.profile()), "--directory", str(w.root),
+           "--cores", "1", "--nolock", "-n"] + [str(t) for t in targets]
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, "dry run failed:\n" + out
+    plan, in_table = {}, False
+    for line in res.stdout.splitlines():
+        if line.startswith("Job stats:"):
+            in_table = True
+        elif in_table and line.startswith("total"):
+            break
+        elif in_table:
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                plan[parts[0]] = int(parts[1])
+    return plan, out
+
+
+def _patch(path, old, new):
+    text = path.read_text()
+    assert text.count(old) == 1, f"{path.name}: {old!r} found {text.count(old)} times"
+    path.write_text(text.replace(old, new))
+
+
+def _source_copy(w, name):
+    """A copy of the repository's workflow/, tools/, config/ and workflow
+    profile, file times kept, to patch. Returns the copy's root."""
+    root = w.path(name)
+    for d in ["workflow", "tools", "config", "profiles/workflow"]:
+        shutil.copytree(REPO / d, root / d)
+    return root
+
+
+def test_finished_tree_plans_only_qc_rules(w):
+    fake_pileup(w)
+    for skip_remap in (True, False):
+        write_fake_config(w, {"params": {"souporcell": {"skip_remap": skip_remap}}})
+        plan, out = planned_rules(w)
+        assert "capture_metrics" in plan, out  # the plan reached the tree
+        other = sorted(set(plan) - QC_ALLOWED_RULES)
+        assert not other, (
+            f"on a finished tree (skip_remap {skip_remap}) a dry run plans "
+            + ", ".join(other) + ". A new output or input on a pileup rule "
+            "re-runs it on every finished capture; a new QC rule goes in "
+            "QC_ALLOWED_RULES.\n" + out)
+
+
+# A rule that reads a new output of cellsnp_pileup, as a new QC rule would.
+EXTRA_QC_RULE = """
+
+rule qc_extra:
+    input:
+        out_dir / "cellsnp/{platform}/{capture_id}/extra.tsv",
+    output:
+        out_dir / "qc/{platform}/{capture_id}/extra.txt",
+    shell:
+        "cp {input} {output}"
+"""
+
+
+def test_finished_tree_guard_sees_new_output_and_input(w):
+    # Negative controls: the guard above fails on each of these edits.
+    fake_pileup(w)
+    # A new output on a pileup rule, read by a new QC rule. (Snakemake 7.32
+    # plans a rule for a missing output only when a job needs that output, and
+    # a new output is added to be read.)
+    wf = _source_copy(w, "new_output") / "workflow"
+    _patch(wf / "rules/cellsnp.smk",
+           '        oth=out_dir / "cellsnp/{platform}/{capture_id}/cellSNP.tag.OTH.mtx",\n',
+           '        oth=out_dir / "cellsnp/{platform}/{capture_id}/cellSNP.tag.OTH.mtx",\n'
+           '        extra=out_dir / "cellsnp/{platform}/{capture_id}/extra.tsv",\n')
+    (wf / "rules/qc.smk").write_text((wf / "rules/qc.smk").read_text() + EXTRA_QC_RULE)
+    plan, out = planned_rules(w, wf / "Snakefile",
+                              targets=["all", w.out / "qc/short/cap1/extra.txt"])
+    assert "cellsnp_pileup" in plan and "qc_extra" in plan, out
+    # A new input, newer than the rule's outputs.
+    wf = _source_copy(w, "new_input") / "workflow"
+    newer = w.path("new_input.txt")
+    newer.write_text("written after the tree\n")
+    _patch(wf / "rules/souporcell.smk",
+           '    output:\n        ref=out_dir / "souporcell/{platform}/{capture_id}/ref.mtx",\n',
+           f'        extra="{newer}",\n'
+           '    output:\n        ref=out_dir / "souporcell/{platform}/{capture_id}/ref.mtx",\n')
+    plan, out = planned_rules(w, wf / "Snakefile")
+    assert "souporcell_vartrix" in plan, out
+    # A comment appended to a popscle merge script, with the script newer than
+    # pileup.cel.gz, as a checkout leaves an edited file on a finished tree: the
+    # per-chromosome files are temporary, so every dsc-pileup job is planned.
+    # On the unchanged tree the checked-out script is older than the fabricated
+    # outputs, which is why (a) alone cannot see such an edit and (b) digests it.
+    wf = _source_copy(w, "merge_cel") / "workflow"
+    script = wf / "scripts/merge_cel.py"
+    script.write_text(script.read_text() + "# a comment\n")
+    plan, out = planned_rules(w, wf / "Snakefile")
+    assert plan.get("merge_cel") == 1 and plan.get("dsc_pileup_by_chromosome") == 22, out
+
+
+# --- Digests of the rules outside QC_ALLOWED_RULES and of their files ------------
+_RULE_START = re.compile(r"^(?:rule|checkpoint)\s+(\w+)\s*:|^use\s+rule\s+\S+\s+as\s+(\w+)\s+with\s*:")
+
+
+def _rule_files(root):
+    return [root / "workflow/Snakefile"] + sorted((root / "workflow/rules").glob("*.smk"))
+
+
+def rule_sources(root=REPO):
+    """{rule: its text} for every rule in root's Snakefile and rules/*.smk, from
+    its `rule` (or `use rule ... as NAME with`) line to the next line in
+    column 0."""
+    found = {}
+    for smk in _rule_files(root):
+        lines = smk.read_text().splitlines(True)
+        for i, line in enumerate(lines):
+            m = _RULE_START.match(line)
+            if m:
+                j = i + 1
+                while j < len(lines) and (not lines[j].strip() or lines[j][0] in " \t"):
+                    j += 1
+                name = m.group(1) or m.group(2)
+                assert name not in found, f"rule {name} is defined twice"
+                found[name] = "".join(lines[i:j])
+    return found
+
+
+def _code_tokens(text):
+    """The code's tokens (names, operators, strings, numbers), one per line,
+    without comments and layout. An f-string is one token, its source text, as
+    Python 3.11 gives it; Python 3.12 and later split it into parts, which are
+    joined back here so a rule gives one digest under every version."""
+    skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+            tokenize.DEDENT, tokenize.ENDMARKER}
+    starts = {getattr(tokenize, n) for n in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, n)}
+    ends = {getattr(tokenize, n) for n in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, n)}
+    lines = text.splitlines(True)
+
+    def source(start, end):
+        (r0, c0), (r1, c1) = start, end
+        if r0 == r1:
+            return lines[r0 - 1][c0:c1]
+        return lines[r0 - 1][c0:] + "".join(lines[r0:r1 - 1]) + lines[r1 - 1][:c1]
+
+    out, depth, opened = [], 0, None
+    for t in tokenize.generate_tokens(io.StringIO(text).readline):
+        if t.type in starts:
+            depth, opened = depth + 1, opened if depth else t.start
+        elif t.type in ends:
+            depth -= 1
+            if not depth:
+                out.append(source(opened, t.end))
+        elif not depth and t.type not in skip:
+            out.append(t.string)
+    return "\n".join(out)
+
+
+def _code_digest(text):
+    """sha256 of the code's tokens. A comment outside a string or a change of
+    layout between tokens leaves it as it is; any edit inside a string, a shell
+    command included, changes it."""
+    return hashlib.sha256(_code_tokens(text).encode()).hexdigest()
+
+
+def heavy_files(root=REPO, sources=None):
+    """The files under workflow/scripts/ and tools/ (paths relative to root) that
+    a rule outside QC_ALLOWED_RULES runs or takes as input: the files its code
+    names (`scripts/<file>`, `tools_dir / "<file>"`), and the files those name in
+    turn (a Python import counts)."""
+    sources = sources or rule_sources(root)
+    local = {p.relative_to(root).as_posix(): p for d in ["workflow/scripts", "tools"]
+             for p in sorted((root / d).iterdir()) if p.is_file()}
+    todo = set()
+    for name, text in sources.items():
+        if name not in QC_ALLOWED_RULES:
+            code = _code_tokens(text)
+            todo |= {"workflow/scripts/" + f
+                     for f in re.findall(r"\bscripts/([\w.-]*\w)", code)}
+            todo |= {"tools/" + f for f in re.findall(r'tools_dir\s*/\s*"([\w.-]*\w)"', code)}
+    done = set()
+    while todo:
+        f = todo.pop()
+        assert f in local, f"{f} is named by a rule but is not a file"
+        done.add(f)
+        text = local[f].read_text()
+        for other, p in local.items():
+            imported = p.suffix == ".py" and re.search(
+                r"^\s*(?:import|from)\s+" + re.escape(p.stem) + r"\b", text, re.M)
+            if other not in done and (p.name in text or imported):
+                todo.add(other)
+    return sorted(done)
+
+
+def heavy_digests(root=REPO):
+    """{(kind, name): sha256} of the rules outside QC_ALLOWED_RULES (by their
+    tokens) and of the files they run or read (by their bytes)."""
+    sources = rule_sources(root)
+    rows = {("rule", n): _code_digest(t) for n, t in sources.items()
+            if n not in QC_ALLOWED_RULES}
+    rows.update({("file", f): hashlib.sha256((root / f).read_bytes()).hexdigest()
+                 for f in heavy_files(root, sources)})
+    return rows
+
+
+def recorded_heavy_digests(kinds=("rule", "file")):
+    """{(kind, name): sha256} of heavy_rules.tsv's rows of these kinds."""
+    rows = {}
+    for line in HEAVY_RULES_TSV.read_text().splitlines():
+        if line and not line.startswith("#") and not line.startswith("kind\t"):
+            kind, name, sha = line.split("\t")
+            if kind in kinds:
+                rows[(kind, name)] = sha
+    return rows
+
+
+def _row_changes(now, recorded):
+    """Names of the rows that differ, that are missing from the file, or that
+    name something the source no longer has."""
+    return sorted({key[1] for key in set(now) | set(recorded)
+                   if now.get(key) != recorded.get(key)})
+
+
+def heavy_changes(root=REPO):
+    """The rules and files whose digest differs from heavy_rules.tsv, or that
+    have no row there, or whose row names nothing that exists now."""
+    return _row_changes(heavy_digests(root), recorded_heavy_digests(("rule", "file")))
+
+
+def snakemake_rules(w, root=REPO):
+    """(every rule Snakemake defines, {rule: container image}) for root's
+    workflow with w's config, from `snakemake --list` and a Snakefile that
+    includes the workflow and prints each rule's image as it is parsed."""
+    probe = w.path("list_rules.smk")
+    probe.write_text(
+        f'include: "{root / "workflow/Snakefile"}"\n\n\n'
+        "for _r in sorted(workflow.rules, key=lambda r: r.name):\n"
+        '    print("IMAGE", _r.name, _r.container_img or "", sep="\\t")\n')
+    res = subprocess.run(["snakemake", "--snakefile", str(probe), "--configfile",
+                          str(w.path("config.yaml")), "--directory", str(w.root), "--list"],
+                         text=True, capture_output=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    images, rules = {}, set()
+    for line in res.stdout.splitlines():
+        if line.startswith("IMAGE\t"):
+            _, rule, image = line.split("\t")
+            images[rule] = image
+        elif line and not line[0].isspace():
+            rules.add(line.strip())
+    assert rules == set(images), (rules, images)
+    return rules, images
+
+
+def test_heavy_rules_unchanged(w):
+    fake_pileup(w)
+    rules, _ = snakemake_rules(w)
+    assert rules == set(rule_sources()), (
+        "the rules Snakemake defines and the rules found in workflow/Snakefile and "
+        f"workflow/rules/*.smk differ: {sorted(rules ^ set(rule_sources()))}")
+    changed = heavy_changes()
+    assert not changed, (
+        "changed since heavy_rules.tsv was recorded, or without a row there: "
+        + ", ".join(changed) + ". An edit to the shell, params, input or output of "
+        "a rule outside QC_ALLOWED_RULES, or to a file it runs or reads, can make "
+        "Snakemake run it again on every finished capture. " + HEAVY_ROW_ADVICE)
+
+
+def test_heavy_digests_see_edits(w):
+    # Negative controls for the test above, on a copy of the sources.
+    root = _source_copy(w, "copy")
+    assert heavy_changes(root) == []
+    # An f-string is one token, its source text, under every Python version.
+    assert _code_tokens('x = f"a {b!r} {c:>{d}}"  # e\n') == 'x\n=\nf"a {b!r} {c:>{d}}"'
+    soup = root / "workflow/rules/souporcell.smk"
+    _patch(soup, "# Keep ref/alt matrices WITH", "# Keep the ref/alt matrices WITH")
+    assert heavy_changes(root) == [], "a comment outside a string does not re-run a rule"
+    _patch(soup, "--umi {params.extra}", "--umi --other {params.extra}")
+    assert heavy_changes(root) == ["souporcell_vartrix"], heavy_changes(root)
+    _patch(root / "workflow/rules/cellsnp.smk",
+           'minCOUNT=config["params"]["cellsnp_lite"]["minCOUNT"],',
+           'minCOUNT=config["params"]["cellsnp_lite"]["minCOUNT"] + 1,')
+    assert "cellsnp_pileup" in heavy_changes(root), heavy_changes(root)
+    _patch(root / "workflow/rules/popscle.smk", '"zcat {input.umi} | gzip -n > {output.umi}"',
+           '"zcat {input.umi} | gzip -n -6 > {output.umi}"')
+    assert "merge_umi" in heavy_changes(root), heavy_changes(root)
+    for f in ["workflow/scripts/covered_variants.sh", "workflow/scripts/merge_cel.py",
+              "tools/build_informative_panel.sh"]:
+        (root / f).write_text((root / f).read_text() + "# one more line\n")
+        assert f in heavy_changes(root), (f, heavy_changes(root))
+    # A new rule outside QC_ALLOWED_RULES, and a new file it runs, have no row.
+    (root / "workflow/scripts/new_step.py").write_text("print('new')\n")
+    smk = root / "workflow/rules/popscle.smk"
+    smk.write_text(smk.read_text() + '\n\nrule new_step:\n    output:\n        "x.txt",\n'
+                   '    script:\n        "../scripts/new_step.py"\n')
+    changed = heavy_changes(root)
+    assert "new_step" in changed and "workflow/scripts/new_step.py" in changed, changed
+
+
+# --- Digests of what Snakemake records of those rules' jobs -----------------------
+# The configs under which `snakemake --touch --forceall` gives every rule outside
+# QC_ALLOWED_RULES at least one job on the fabricated tree (cap1, short; cap2,
+# long, in panel_build): the two values of souporcell's skip_remap, the panel
+# built in the workflow with the read pre-filter on and a platform override for
+# the long capture, and a somatic panel given per capture with non-SNV records
+# dropped, each with both barcode sets; and the shipped config/config.yaml with
+# only its paths filled in, so a default that a consumer's config leaves unset
+# reaches the jobs as it would there.
+GUARD_VARIANTS = {
+    "skip_remap": ({}, {}),
+    "remap": ({"params": {"souporcell": {"skip_remap": False}}}, {}),
+    "panel_build": ({"panel": {"build_in_workflow": True, "informative": True,
+                               "common_sites": "sites.vcf.gz"},
+                     "params": {"read_filter": {"max_nM": 5, "max_NH": 1},
+                                "cellsnp_lite": {"platform_params": {
+                                    "long": {"min_mapq": 1, "min_len": 0}}}}},
+                    {"donors": "0101;0102;0103", "add_long": True}),
+    "somatic": ({"panel_kind": "somatic", "somatic": {"non_snv": "drop"}},
+                {"sites_vcf": "sites.vcf.gz"}),
+    "shipped": ("config/config.yaml", {}),
+}
+# What Snakemake 7.32.4 records for each output (persistence.py,
+# Persistence.finished) and its rerun triggers compare: the params (each one's
+# repr, sorted), the input files, the container image, the conda env and the
+# code. The code is Python bytecode, which differs between Python versions, so
+# it is left out, and the shell command stands in for the shell text it holds.
+# Snakemake records the shell command with threads and resources filled in, and
+# neither is a rerun trigger, so the touch run reads a copy of the workflow
+# profile with every value set to a placeholder.
+RECORDED_FIELDS = ("params", "input", "shellcmd", "container_img_url", "conda_env")
+
+
+def _masked_profile(w, root):
+    """root's workflow profile with every set-resources value replaced by a
+    placeholder, and without its conda and group settings."""
+    d = w.path("profile_masked")
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    prof = yaml.safe_load((root / "profiles/workflow/config.yaml").read_text())
+    for k in ("use-conda", "conda-frontend", "groups"):
+        prof.pop(k, None)
+    for res in (prof.get("set-resources") or {}).values():
+        for k, v in res.items():
+            res[k] = 1 if isinstance(v, int) else (
+                "1GB" if re.fullmatch(r"\d+\s*[KMGT]?B", str(v)) else "placeholder")
+    (d / "config.yaml").write_text(yaml.safe_dump(prof, sort_keys=False))
+    return d
+
+
+def _write_variant(w, name, root=REPO):
+    """w's config and captures.csv for a variant of GUARD_VARIANTS. A variant
+    given as a file is root's config file with only its paths filled in."""
+    overrides, captures = GUARD_VARIANTS[name]
+    if isinstance(overrides, str):
+        cfg = yaml.safe_load((root / overrides).read_text())
+        cfg["deps"].update(captures=str(w.path("captures.csv")),
+                           sites_vcf=FAKE_CONFIG["deps"]["sites_vcf"])
+        cfg["outs"].update(root=str(w.out), logs=str(w.logs))
+        cfg["ref"]["souporcell"]["genome_fasta"] = str(w.path("genome.fa"))
+        w.path("config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    else:
+        write_fake_config(w, overrides)
+    rows = [fake_capture(w)] + ([fake_capture(w, "cap2", "long")]
+                                if captures.get("add_long") else [])
+    extra = [k for k in captures if k != "add_long"]
+    for row in rows:
+        row.update({k: captures[k] for k in extra})
+    w.write_captures(rows, FAKE_CAPTURE_COLUMNS + extra)
+
+
+def _within(path, folder):
+    try:
+        Path(path).relative_to(folder)
+        return True
+    except ValueError:
+        return False
+
+
+def _with_tokens(text, folders):
+    """text with each folder of `folders` ({folder: token}) written as its token,
+    the longest first, so a folder inside another (the scratch folder inside the
+    repository, or a copy of the sources inside the scratch folder) keeps its
+    own token. A folder is matched with its trailing slash, so it never matches
+    the start of a longer name beside it."""
+    for folder, token in sorted(folders.items(), key=lambda kv: -len(str(kv[0]))):
+        text = text.replace(str(folder) + "/", token + "/")
+    return text
+
+
+def _sorted_with_tokens(values, folders):
+    """The values with their folders written as tokens, sorted afterwards.
+    Snakemake records a job's input files and params sorted as they are, so
+    for a job with one input in the scratch folder and one in the repository
+    the recorded order follows how those two folders' own paths sort, which
+    differs from one machine to the next. Sorting the tokens' form does not."""
+    return sorted(_with_tokens(str(v), folders) for v in values)
+
+
+def _source_file(path, root, w):
+    """True for a file of root's sources: an absolute path inside root that is
+    not in w's scratch folder, unless root is a copy inside that folder."""
+    p = Path(path)
+    return (p.is_absolute() and p.is_file() and _within(p, root)
+            and (not _within(p, w.root) or _within(root, w.root)))
+
+
+def _recorded_jobs(w, root):
+    """{rule: [record text]} of the records Snakemake keeps under w's
+    .snakemake/metadata/ for the outputs of every rule outside QC_ALLOWED_RULES:
+    the output, RECORDED_FIELDS and, after each input that is a file of root's
+    sources, the sha256 of its bytes, with w's folder and root written as
+    tokens."""
+    meta = w.root / ".snakemake" / "metadata"
+    jobs = {}
+    for p in sorted(meta.rglob("*")):
+        if not p.is_file():
+            continue
+        rec = json.loads(p.read_text())
+        if rec.get("rule") in QC_ALLOWED_RULES:
+            continue
+        # A record is named by the urlsafe base64 of its output path, cut into
+        # folders whose names start with @ where it is longer than a file name.
+        name = "".join(part.lstrip("@") for part in p.relative_to(meta).parts)
+        folders = {root: "<REPO>", w.root: "<ROOT>"}
+        entry = {k: rec.get(k) for k in RECORDED_FIELDS}
+        entry["output"] = base64.urlsafe_b64decode(name).decode()
+        entry["input"] = _sorted_with_tokens(
+            [f + " sha256:" + hashlib.sha256(Path(f).read_bytes()).hexdigest()
+             if _source_file(f, root, w) else f for f in rec.get("input") or []], folders)
+        entry["params"] = _sorted_with_tokens(rec.get("params") or [], folders)
+        jobs.setdefault(rec["rule"], []).append(_with_tokens(
+            json.dumps(entry, sort_keys=True), folders))
+    return jobs
+
+
+def _touch_records(w, runs):
+    """{label: {rule: [record text]}} for each (label, root, variant) of `runs`:
+    `snakemake --touch --forceall` with root's workflow under the variant's
+    config, each on a fabricated tree of its own in w (made by fake_pileup and
+    removed afterwards), all at once. Touching a job writes its record and runs
+    nothing; Snakemake 7.32.4 waits a tenth of a second per job it touches, so
+    the runs overlap. Rules in QC_ALLOWED_RULES are left out."""
+    started = []
+    for label, root, variant in runs:
+        v = Workdir(w.path("guard_" + label))
+        v.root.mkdir()
+        fake_pileup(v)
+        _write_variant(v, variant, root)
+        cmd = ["snakemake", "--snakefile", str(root / "workflow/Snakefile"),
+               "--configfile", str(v.path("config.yaml")),
+               "--workflow-profile", str(_masked_profile(v, root)), "--directory", str(v.root),
+               "--cores", "1", "--nolock", "--touch", "--forceall"]
+        with open(v.path("touch.log"), "w") as log:
+            started.append((label, root, v, subprocess.Popen(
+                cmd, stdout=log, stderr=subprocess.STDOUT, text=True)))
+    records = {}
+    for label, root, v, proc in started:
+        proc.wait()
+        assert proc.returncode == 0, (f"{label}: snakemake --touch failed\n"
+                                      + v.path("touch.log").read_text()[-5000:])
+        records[label] = _recorded_jobs(v, root)
+        shutil.rmtree(v.root)
+    return records
+
+
+def _job_rows(records_by_variant):
+    """{("jobs", rule): sha256} over each rule's records under every variant,
+    each prefixed with its variant's name, sorted."""
+    per_rule = {}
+    for variant, records in records_by_variant.items():
+        for rule, jobs in records.items():
+            per_rule.setdefault(rule, []).extend(variant + "\n" + j for j in jobs)
+    return {("jobs", rule): hashlib.sha256("\n\n".join(sorted(jobs)).encode()).hexdigest()
+            for rule, jobs in per_rule.items()}
+
+
+def job_digests(w, root=REPO, variants=None):
+    """{("jobs", rule): sha256} for every rule outside QC_ALLOWED_RULES that has
+    a job under `variants` (default: all of GUARD_VARIANTS), over what Snakemake
+    records of its jobs (_recorded_jobs) on a fabricated tree per variant, made
+    in w and removed again."""
+    names = list(variants or GUARD_VARIANTS)
+    records = _touch_records(w, [(name, root, name) for name in names])
+    return _job_rows({name: records[name] for name in names})
+
+
+def test_heavy_jobs_unchanged(w):
+    fake_pileup(w)
+    rules, _ = snakemake_rules(w)
+    now = job_digests(w)
+    unrecorded = sorted(rules - QC_ALLOWED_RULES - {name for _, name in now})
+    assert not unrecorded, (
+        "no config of GUARD_VARIANTS gives a job of " + ", ".join(unrecorded)
+        + "; add one that does")
+    changed = _row_changes(now, recorded_heavy_digests(("jobs",)))
+    assert not changed, (
+        "what Snakemake records of the jobs of " + ", ".join(changed) + " on the "
+        "fabricated tree (their params, input files, shell command and container "
+        "image, and the bytes of each repository file they take as an input) "
+        "changed since heavy_rules.tsv was recorded, or has no row there. Snakemake "
+        "runs a job again on a finished capture when its recorded params, input "
+        "files or image change. " + HEAVY_ROW_ADVICE)
+
+
+def test_heavy_jobs_see_edits_outside_rules(w):
+    # A record's inputs come out in one order wherever the scratch folder and the
+    # repository sit: here the two folders sort one way, then the other.
+    for scratch, repo in [("/a/scratch", "/b/repo"), ("/b/scratch", "/a/repo")]:
+        got = _sorted_with_tokens(
+            sorted([scratch + "/out/x.tsv", repo + "/workflow/scripts/s.sh", "sites.vcf.gz"]),
+            {repo: "<REPO>", scratch: "<ROOT>"})
+        assert got == ["<REPO>/workflow/scripts/s.sh", "<ROOT>/out/x.tsv", "sites.vcf.gz"], got
+    # Negative controls for the test above: groups of edits outside every rule's
+    # text, each in its own copy of the sources, against an unedited copy, under
+    # one config. Within a group, each edit changes rules no other edit changes.
+    groups = {
+        "base": [],
+        "outside": [
+            # A helper in common.smk that resolves a cellsnp param (min_mapq 20 to 25).
+            ("workflow/rules/common.smk", "return cs[name] if v is None else v",
+             "return (cs[name] if v is None else v) + (5 if name == 'min_mapq' else 0)"),
+            # A module-level name in a rule file: popscle's chromosome list.
+            ("workflow/rules/popscle.smk", "range(1, 23)", "range(1, 22)"),
+            # The scan's default image, a module-level name in common.smk.
+            ("workflow/rules/common.smk", "samtools:1.22--h96c455f_0",
+             "samtools:1.21--h96c455f_0"),
+            # A default added in the schema for a param that FAKE_CONFIG leaves
+            # unset and select_empty_barcodes hands to its script.
+            ("workflow/schemas/config.schema.yaml",
+             "          umi_window:\n            type: array\n",
+             "          umi_window:\n            type: array\n            default: [10, 200]\n"),
+            # Threads and memory in the workflow profile, which are not rerun triggers.
+            ("profiles/workflow/config.yaml",
+             'threads: 16  # cheaper and slower: 8, or 4 with mem "16GB" (see above)\n'
+             '    mem: "32GB"',
+             'threads: 8  # cheaper and slower: 8, or 4 with mem "16GB" (see above)\n'
+             '    mem: "16GB"')],
+        "absolute": [
+            # A helper that makes the sheet's relative paths absolute.
+            ("workflow/rules/common.smk",
+             "        return captures.loc[wildcards.capture_id, field]\n",
+             "        return str(Path(captures.loc[wildcards.capture_id, field]).absolute())\n"),
+            # A new line in the scan's script, a repository file the scan takes as
+            # an input (the scan reads its BAM through souporcell_bam, not lookup()).
+            ("workflow/scripts/covered_variants.sh", "\nset -euo pipefail\n",
+             "\nset -euo pipefail\n# one more line\n")],
+        # A helper that resolves the link a DVC checkout leaves for the panel.
+        "resolve": [("workflow/rules/common.smk", '    return config["deps"]["sites_vcf"]\n',
+                     '    return str(Path(config["deps"]["sites_vcf"]).resolve())\n')],
+    }
+    runs = []
+    for label, edits in groups.items():
+        root = _source_copy(w, label)
+        for path, old, new in edits:
+            _patch(root / path, old, new)
+        runs.append((label, root, "skip_remap"))
+    records = _touch_records(w, runs)
+    rows = {label: _job_rows({"skip_remap": records[label]}) for label in groups}
+    expected = {
+        "outside": ["cellsnp_pileup", "merge_cel", "souporcell_covered_variants",
+                    "select_empty_barcodes"],
+        "absolute": ["cellsnp_pileup", "select_empty_barcodes", "split_bam_by_chromosome",
+                     "souporcell_vartrix", "souporcell_covered_variants"],
+        "resolve": ["cellsnp_pileup", "split_vcf_by_chromosome", "souporcell_covered_variants"],
+    }
+    for label, rules in expected.items():
+        changed = _row_changes(rows[label], rows["base"])
+        for rule in rules:
+            assert rule in changed, (label, rule, changed)
+    assert "souporcell_vartrix" not in _row_changes(rows["outside"], rows["base"])
+
+
+def print_heavy_rows():
+    """heavy_rules.tsv's rows as the source gives them now, for a change that
+    means to touch a rule outside QC_ALLOWED_RULES (needs the unit tools)."""
+    tmp = Path(tempfile.mkdtemp(prefix="sc_pileup_heavy_"))
+    try:
+        rows = dict(heavy_digests())
+        rows.update(job_digests(Workdir(tmp)))
+        order = {"rule": 0, "file": 1, "jobs": 2}
+        for kind, name in sorted(rows, key=lambda k: (order[k[0]], k[1])):
+            print(f"{kind}\t{name}\t{rows[(kind, name)]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_fake_pileup_is_consistent(w):
+    dirs = fake_pileup(w)
+    cs, so, ps = dirs["cellsnp"], dirs["souporcell"], dirs["popscle"]
+    for m in ["AD", "DP", "OTH"]:
+        n_rows, n_cols, _ = _mtx_read(cs / f"cellSNP.tag.{m}.mtx")
+        assert (n_rows, n_cols) == (len(FAKE_CELLSNP_RECORDS), len(FAKE_CELLS))
+    assert (cs / "cellSNP.samples.tsv").read_text().split() == sorted(FAKE_CELLS)
+    assert sh(f"htsfile {cs / 'cellSNP.base.vcf.gz'}").stdout.split("\t")[1].startswith(
+        "VCF version 4.2 BGZF-compressed")
+    with gzip.open(cs / "cellSNP.base.vcf.gz", "rt") as fh:
+        base = [ln.split("\t") for ln in fh if not ln.startswith("#")]
+    assert base[-1][7].strip() == "AD=0;DP=0;OTH=1", base[-1]   # other bases only
+    assert (so / "barcodes.tsv").read_text().split() == FAKE_CELLS
+    ids = [ln.split("\t")[2] for ln in (so / "variants.vcf").read_text().splitlines()
+           if not ln.startswith("#")]
+    assert ids == [FAKE_PANEL[r - 1][0] for r in FAKE_SCAN_RECORDS] and ids.count("del") == 2
+    _, _, ref = _mtx_read(so / "ref.mtx")
+    _, _, alt = _mtx_read(so / "alt.mtx")
+    assert [e[:2] for e in ref] == [e[:2] for e in alt]          # one entry list
+    assert sum(r[2] == 0 and a[2] == 0 for r, a in zip(ref, alt)) == 4  # zero lines
+    with gzip.open(ps / "pileup.cel.gz", "rt") as fh:
+        assert [ln.split("\t")[1] for ln in fh][1:] == sorted(FAKE_CELLS)
+    with gzip.open(ps / "pileup.var.gz", "rt") as fh:
+        assert sum(1 for _ in fh) - 1 == len(FAKE_POPSCLE_RECORDS)
+    # The module's own metrics script reads the tree, and is the only job run.
+    import pandas as pd
+    res = w.snakemake([w.out / "qc/short/cap1.metrics.csv"])
+    ran = re.findall(r"^(?:local)?rule (\w+):", res.stdout + res.stderr, re.M)
+    assert ran == ["capture_metrics"], res.stdout + res.stderr
+    m = pd.read_csv(w.out / "qc/short/cap1.metrics.csv").set_index(["engine", "barcode_set"])
+    cs_umis = [FAKE_UMIS.get((r, b), (0, 0, 0)) for r in FAKE_CELLSNP_RECORDS for b in FAKE_CELLS]
+    c = m.loc[("cellsnp", "cells")]
+    assert (c["total_depth"], c["total_alt"], c["total_other"]) == (
+        sum(x[0] + x[1] for x in cs_umis), sum(x[1] for x in cs_umis),
+        sum(x[2] for x in cs_umis)) == (19, 10, 3), c
+    so_umis = [FAKE_UMIS.get((r, b), (0, 0, 0)) for r in FAKE_SCAN_RECORDS for b in FAKE_CELLS
+               if "," not in FAKE_PANEL[r - 1][4]]
+    s = m.loc[("souporcell", "cells")]
+    assert (s["n_sites"], s["n_cells"], s["total_depth"], s["total_alt"]) == (
+        len(FAKE_SCAN_RECORDS), len(FAKE_CELLS), sum(x[0] + x[1] for x in so_umis),
+        sum(x[1] for x in so_umis)) == (11, 4, 20, 10), s
+    assert m.loc[("popscle", "cells")]["n_sites"] == len(FAKE_POPSCLE_RECORDS)
+    assert m.loc[("cellsnp", "empties")]["n_cells"] == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -785,6 +1831,9 @@ def test_covered_variants_symbolic_alt_fails(w):
 
 # --------------------------------------------------------------------------- #
 def main(argv):
+    if argv[1:] == ["--heavy-rules"]:
+        print_heavy_rows()
+        return 0
     pattern = argv[1] if len(argv) > 1 else ""
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f) and pattern in n]

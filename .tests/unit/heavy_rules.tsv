@@ -1,0 +1,66 @@
+# Digests of every rule outside QC_ALLOWED_RULES (.tests/unit/test_workflow.py),
+# of every file under workflow/scripts/ or tools/ that such a rule runs or reads,
+# and of what Snakemake records of such a rule's jobs. An edit that changes one
+# can make Snakemake run a pileup again on a finished capture; see "The pileup
+# rerun guard" in test_workflow.py. A row covers:
+#   rule  the rule's text, by its tokens: a comment outside a string or a
+#         change of layout leaves it, any other edit (a shell command, a log
+#         path included) changes it
+#   file  the file's bytes
+#   jobs  the records Snakemake writes for the rule's outputs on the fabricated
+#         tree after `snakemake --touch` under each config of GUARD_VARIANTS:
+#         each output's params, input files, shell command (threads and
+#         resources masked) and container image, and the bytes of each
+#         repository file a job takes as an input
+# The rows hold for Snakemake 7.32.4: the jobs rows read the record files it
+# writes under .snakemake/metadata/, and an upgrade can change every one.
+# Update a row only in a change that is meant to touch that rule, and say so in
+# its pull request. Print the rows as they are now with
+#   python .tests/unit/test_workflow.py --heavy-rules
+kind	name	sha256
+rule	cellsnp_pileup	ee70b86fb75a31e7cfb06e02f16377329ff23c04e431bd09b223565a45e71530
+rule	cellsnp_pileup_empties	4897d78687979e279aa573240ec48c520a7598ae2f1f270687d2d20521bde4b3
+rule	dsc_pileup_by_chromosome	fe4e3768a4603f616be748edd4dbad348e9a9b60b4086242615e212ae44f0058
+rule	informative_panel	25c5ee472d7360e627198af5b6743c8651d10246a45b8f1d022f4b4235960e71
+rule	merge_cel	898ee95450a6af54c7eda5fd47033a8c7e63da8adbfe17ef62898e1f2ad343ab
+rule	merge_plp	5f868207f76ecf24b6b624055f82fdb21dacaeb6dc0eca1b3e980d6a8d64c666
+rule	merge_umi	8e5d7af66a9f5fff4a72d2e4b651da2fbfbb33c05069677d6e5661afdeb996cc
+rule	merge_var	f57b8166f82bfb90a1f0add25f69b0c287e82aeb5c88a67369916c03ae29c688
+rule	read_filter_bam	b4ea10f7053fd48b2910c0f2ce90b440409e11f98739dc63a94e1a30d4fe47bd
+rule	select_empty_barcodes	9b36df8e93f1d03c2e9351b8d3833991ff1c7da11694562f4bbe5f0aef665ce9
+rule	somatic_site_types	5407ba16d7921cfe9cb5f877eec05650405a0e87e8a2b5549306b0d4db607458
+rule	somatic_snv_sites	ff2c83de61b10950d32acf84059958ad38e00564be15842b019b701e24728ef6
+rule	souporcell_covered_variants	006c4d6dbc0fc67722eb473b3fbd382d29c1ca5051c3a8009f328e67c656e144
+rule	souporcell_remap	f0c94557e9529b880ef21de8e053659239574cb26ab44066116ea66ef40898b9
+rule	souporcell_vartrix	de8b43988c549e99abd3d2202a35719c7caec1fb2078c81561da3fe3d11db3e9
+rule	split_bam_by_chromosome	27123663fc2ff09fd605c733a304ce5cb6a1f67e9a45a7e2d864ec10737e469b
+rule	split_vcf_by_chromosome	8e788e787d793437cb20c1530a6561d7191105c67781d9889426a56f93ed45af
+rule	wrangle_plp_by_chromosome	4ce4a3e3b3e9f3eedde7c7b3bd6c0e372010559e6319eb99e311dbd743942ec3
+rule	wrangle_umi_by_chromosome	e5c2fdc8c0fd4cb24f16934e16be587a9de246c01184fa4b5192166820de0040
+file	tools/build_informative_panel.sh	35d899debfc550271832a103c0e214414a22bd203c956a8eeb1f3311687ab2c6
+file	workflow/scripts/check_site_types.sh	56983c5065e5b9b4088e6d5a97d1830e5d6035cc7fee42b501e3e2ac39e483e7
+file	workflow/scripts/covered_variants.sh	5f4cf6cee61b589539bd5f3467578fdbf4b28964430a28bc647c60c00a09f8ec
+file	workflow/scripts/merge_cel.py	3edf36141067a1118b715a48fd1c4c92dd2e71ad3a19362a0abed0832a68d728
+file	workflow/scripts/merge_var.py	e803ef1f39e6d8e033d2a703db58d18f8c9cb0bff45676d4840ce74ae65df33a
+file	workflow/scripts/select_empty_barcodes.py	9b00ef7820d0cd5cdcff435edc72947af407401572ba1e93354e48562cbcf5ca
+file	workflow/scripts/wrangle_plp.py	cc8661bd4eff6426a50399562f55b3aa1e1b0dd0d1e82ab5d237513e5cc2f537
+file	workflow/scripts/wrangle_umi.py	d9d5340e92c86813e7d181f07426e7761f1c67f9fec9e1075a1695a413a1c0d1
+jobs	cellsnp_pileup	dd301f07fdbc176a9e04ad10d3bdf5476b66cff4c8fcf23f06240430e8947d7e
+jobs	cellsnp_pileup_empties	20d6b0a9650b00887a266cfa5286026ed60a6a0c3f7b0bb47235e8429bdccbc9
+jobs	dsc_pileup_by_chromosome	39add207a9633985e7604245829a5a053f0fa21c9202b23ed4114273dd2e937e
+jobs	informative_panel	ca5673455a29a5fa2f0078b5df9b33d19dd17054a5e718b57c68c1376847a3b3
+jobs	merge_cel	e69873696d24bcdc3da23eae3f3fa5e5f5369cc2b2dac38c78f447158843e8ef
+jobs	merge_plp	da35a0a2d1c7bb805d316789b0fc3247658a55091953579c64edd033dc89f027
+jobs	merge_umi	298f6cea174920e2c648257572c23694acd57d946934dbc8b9a5dcfb9ec2550c
+jobs	merge_var	4bc824133f4ea4c224b6b8e1d31977fdf7324a753be72e33d88f6aacc2793481
+jobs	read_filter_bam	48ecf0b9f764eefa3a027f8e8c8000c21614773bddd6dffa48cd5b7c4758b1a3
+jobs	select_empty_barcodes	483990addf20c769a5706838f2a1f2facc176392c69414bf535c4c65b4e15ab8
+jobs	somatic_site_types	9267e9462472d6dc82ec1f261c8a133888e75c4dd84ba1be5310a0671c66f119
+jobs	somatic_snv_sites	c6c4b4af2856cf2ebfafff13a8a980d1560404a4a7bb732eccf4cd782d358c56
+jobs	souporcell_covered_variants	bb9cf8d898ac2e6cd5b5ae7a26a8af11e00fcab96d458ff97584c6abbfb9ed7a
+jobs	souporcell_remap	b0f5f27905f1dfb2eacea3b2f65f67f83503210c07f37be6f98ec08bd1b79cf4
+jobs	souporcell_vartrix	f936ef76fe413f0e4ae4d01d93d66e064e52518a469e82204616a79e8cf87d93
+jobs	split_bam_by_chromosome	dd3ae184d9c43b045112afb925e1848f36331c4c3061703f8133f6b44dd70813
+jobs	split_vcf_by_chromosome	843c13cea71475df5941071fa6a3bbaffe62edb61eb01bd1fc94b490feb4daa3
+jobs	wrangle_plp_by_chromosome	6f5667d461f436b2707a64b0981b173a3140574ccb87f16230d785877d536063
+jobs	wrangle_umi_by_chromosome	cd430fd66b7d9fe9ea7a5cf1724afd5596e30a3c81548b902b2349cce93aa833
