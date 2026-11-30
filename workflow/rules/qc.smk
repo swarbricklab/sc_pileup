@@ -504,3 +504,56 @@ rule qc_run_record:
         record=_run_record_spec,
     script:
         "../scripts/qc_run_record.py"
+
+
+# --- The row map: each engine row's route back to the panel -------------------
+# rows.pileup.tsv.gz per capture and barcode set (docs/qc_tables.md, "The row
+# map"): one row per row of each engine's site file, with the panel record it is
+# where a walk in panel order resolves it, its candidate parents and a mapping
+# status. It reads the engines' kept site files and the panel table, and for the
+# souporcell engine the site VCF too, since variants.vcf is matched on whole
+# records. Its counts by status go into run.json.
+qc_table("rows.pileup.tsv.gz", "engine_rows", barcode_sets=("cells", "empties"))
+
+
+def _row_map_inputs(wildcards, barcode_set):
+    """The panel files, each engine's site file in this barcode set, and the
+    site VCF when the souporcell engine's rows are matched on whole records."""
+    cid, plat = wildcards.capture_id, wildcards.platform
+    files = {
+        "panel": qc_path(plat, cid, "panel.pileup.json"),
+        "panel_records": qc_path(plat, cid, "panel_records.pileup.tsv.gz"),
+    }
+    for e in _engines_here(plat, barcode_set):
+        files[e] = _engine_spec(e, barcode_set, plat, cid)["rows"]
+    if "souporcell" in files:
+        files["vcf"] = sites_vcf_input(wildcards)
+    return files
+
+
+def _row_map_cells(wildcards):
+    return _row_map_inputs(wildcards, "cells")
+
+
+def _row_map_empties(wildcards):
+    return _row_map_inputs(wildcards, "empties")
+
+
+rule qc_row_map:
+    input:
+        unpack(_row_map_cells),
+    output:
+        qc_path("{platform}", "{capture_id}", "rows.pileup.tsv.gz"),
+    log:
+        logs / "qc/{platform}/{capture_id}/row_map.log",
+    script:
+        "../scripts/qc_row_map.py"
+
+
+use rule qc_row_map as qc_row_map_empties with:
+    input:
+        unpack(_row_map_empties),
+    output:
+        qc_path("{platform}", "{capture_id}", "rows.pileup.tsv.gz", "empties"),
+    log:
+        logs / "qc/{platform}/{capture_id}/empties/row_map.log",

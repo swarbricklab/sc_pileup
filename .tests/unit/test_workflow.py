@@ -626,6 +626,8 @@ QC_ALLOWED_RULES = {
     "souporcell_scan_depth_table",
     "qc_bam_header",
     "qc_run_record",
+    "qc_row_map",
+    "qc_row_map_empties",
 }
 # The QC rules among them that are costly to run again, such as one that reads
 # the BAM: an edit to one, or to a file it runs or reads, would re-run it on
@@ -3125,7 +3127,8 @@ def test_panel_records_fake_panel(w):
     plan, out = planned_rules(w)
     assert plan == {"all": 1, "capture_metrics": 1, "cohort_metrics": 1,
                     "collect_pileup_tables": 1, "qc_panel_axis": 1, "qc_panel_records": 1,
-                    "qc_bam_header": 1, "qc_run_record": 1}, out
+                    "qc_bam_header": 1, "qc_run_record": 1, "qc_row_map": 1,
+                    "qc_row_map_empties": 1}, out
     paths = _panel_paths(w)
     res = w.snakemake(paths)
     assert _ran(res) == ["qc_panel_axis", "qc_panel_records"], res.stdout + res.stderr
@@ -3756,7 +3759,7 @@ def test_scan_depth_reads_what_the_scan_reads(w):
 # --------------------------------------------------------------------------- #
 UNAVAILABLE = "unavailable_in_source_run"
 RUN_RECORD_RULES = ["collect_pileup_tables", "qc_bam_header", "qc_panel_axis",
-                    "qc_panel_records", "qc_run_record"]
+                    "qc_panel_records", "qc_row_map", "qc_row_map_empties", "qc_run_record"]
 
 
 def _run_json(w, capture="cap1", platform="short"):
@@ -3808,7 +3811,7 @@ def _compare_golden():
 def test_run_record_fake_tree(w):
     dirs = fake_pileup(w)
     rec, ran = _record(w)
-    assert ran == RUN_RECORD_RULES, ran
+    assert ran == RUN_RECORD_RULES, ran     # both barcode sets: both row maps
     assert sorted(rec) == ["capture_id", "collector", "module", "platform", "products",
                            "qc_files", "run_id", "tables", "units_version"], sorted(rec)
     assert (rec["module"], rec["units_version"], rec["capture_id"], rec["platform"]) == (
@@ -3902,11 +3905,16 @@ def test_run_record_fake_tree(w):
                "matrices.pileup.tsv": "engine_matrices",
                "cells.pileup.tsv.gz": "predemux_cells",
                "empties/matrices.pileup.tsv": "engine_matrices",
-               "empties/cells.pileup.tsv.gz": "empties"}
+               "empties/cells.pileup.tsv.gz": "empties",
+               "rows.pileup.tsv.gz": "engine_rows",
+               "empties/rows.pileup.tsv.gz": "engine_rows"}
     assert rec["tables"] == {
         rel: {"n_rows": _file_bytes(qc / rel).count(b"\n") - 1, "domain": domain,
               "sha256": _file_sha(qc / rel)} for rel, domain in domains.items()}, rec["tables"]
     assert rec["tables"]["panel_records.pileup.tsv.gz"]["n_rows"] == 12
+    n_rows = len(FAKE_CELLSNP_RECORDS) + len(FAKE_SCAN_RECORDS) + len(FAKE_POPSCLE_RECORDS)
+    assert rec["tables"]["rows.pileup.tsv.gz"]["n_rows"] == n_rows
+    assert rec["tables"]["empties/rows.pileup.tsv.gz"]["n_rows"] == len(FAKE_EMPTY_RECORDS)
     assert rec["qc_files"] == {}
     # Written with qc_io.write_json; the BAM header is temporary and gone.
     assert _run_json(w).read_text() == json.dumps(rec, sort_keys=True, indent=2) + "\n"
@@ -3916,7 +3924,7 @@ def test_run_record_fake_tree(w):
     time.sleep(1.1)
     _, ran = _record(w, ["--forcerun=qc_run_record"])
     assert ran == ["qc_bam_header", "qc_run_record"] and _run_json(w).read_bytes() == first, ran
-    assert assert_qc_tables_pass(*(qc / rel for rel in domains)) == 6
+    assert assert_qc_tables_pass(*(qc / rel for rel in domains)) == 8
 
 
 def test_run_record_reads_kept_logs(w):
@@ -4108,7 +4116,7 @@ def test_run_record_one_engine_and_supplied_ids(w):
     rows = [dict(caps.iloc[0], bam_object_id="md5:00ff")]
     w.write_captures(rows, list(caps.columns) + ["bam_object_id"])
     rec, ran = _record(w)
-    assert ran == RUN_RECORD_RULES, ran
+    assert ran == [r for r in RUN_RECORD_RULES if r != "qc_row_map_empties"], ran
     assert rec["collector"]["config"]["engines"] == ["cellsnp"]
     assert rec["collector"]["consumer_commit"] == "0123abc"
     assert rec["products"]["bam"]["object_id"] == "md5:00ff"
@@ -4165,6 +4173,210 @@ def test_run_record_module_commit(w):
         "unavailable", "unavailable: not the top of a git checkout")
     assert qc_run_record.module_commit(str(w.path("not_a_repo"))) == (
         "unavailable", "unavailable: git could not read the checkout")
+
+
+# --------------------------------------------------------------------------- #
+# The row map (rules qc_row_map and qc_row_map_empties)
+# --------------------------------------------------------------------------- #
+ROWS_HEADER = ["capture_id", "pileup_engine", "cellsnp_row", "vartrix_row", "popscle_snp_id",
+               "chrom", "pos", "ref", "alt", "panel_record_idx", "n_candidate_parents",
+               "mapping_status", "panel_records_sha256"]
+U, R, I, N, O = ("unique", "repeated_emission", "one_of_identical_alleles", "not_in_panel",
+                 "out_of_order")
+
+
+def _row_map_module():
+    sys.path.insert(0, str(SCRIPTS))
+    import qc_row_map
+    return qc_row_map
+
+
+def _sites(rows):
+    """A frame of (chrom, pos, ref, alt) rows, as the row map reads a file."""
+    return pd.DataFrame(rows, columns=["chrom", "pos", "ref", "alt"]).astype(
+        {"chrom": "category", "pos": "int64", "ref": "category", "alt": "category"})
+
+
+def _walk(panel, rows, **kw):
+    """(statuses, panel_record_idx with "" for empty, n_candidate_parents) of
+    a sites-only walk."""
+    m = _row_map_module()
+    pk, rk = m.key_codes(_sites(panel), _sites(rows))
+    status, idx, n = m.walk(pk, rk, row_groups=m.contig_codes(_sites(panel), _sites(rows)), **kw)
+    return [m.STATUSES[s] for s in status], [int(i) or "" for i in idx], n.tolist()
+
+
+# The worked example of docs/qc_tables.md ("The row map").
+EXAMPLE_PANEL = [("chr1", 100, "A", "G"), ("chr1", 200, "C", "T"), ("chr1", 200, "C", "T"),
+                 ("chr1", 300, "G", "A"), ("chr1", 400, "T", "C")]
+EXAMPLE_ROWS = [("chr1", 200, "C", "T"), ("chr1", 400, "T", "C"), ("chr1", 400, "T", "C"),
+                ("chr1", 300, "G", "A"), ("chr1", 500, "A", "C")]
+
+
+def test_row_map_walk_rules(w):
+    # The worked example: one row of each status.
+    assert _walk(EXAMPLE_PANEL, EXAMPLE_ROWS) == (
+        [I, U, R, O, N], ["", 5, 5, "", ""], [2, 1, 1, 1, 0])
+    # Cases by hand, each against the same panel.
+    cases = [
+        # an ordinary match, skipping records the file left out
+        ([0, 3, 4], [U, U, U], [1, 4, 5]),
+        # both copies of an allele kept: neither can be named, the walk moves on
+        ([1, 2, 3], [I, I, U], ["", "", 4]),
+        # one surviving copy of the twins
+        ([0, 1, 4], [U, I, U], [1, "", 5]),
+        # a row that goes backwards, then a repeat of it: both out of order
+        ([3, 0, 0, 4], [U, O, O, U], [4, "", "", 5]),
+        # a twin after the walk passed both copies: out of order
+        ([3, 1], [U, O], [4, ""]),
+        # a twin repeated after the walk took the last copy: one of the twins
+        ([2, 2, 2], [I, I, I], ["", "", ""]),
+        # a record written three times in a row
+        ([0, 0, 0, 3], [U, R, R, U], [1, 1, 1, 4]),
+        # no row at all
+        ([], [], []),
+    ]
+    for rows, statuses, idx in cases:
+        got = _walk(EXAMPLE_PANEL, [EXAMPLE_PANEL[i] for i in rows])
+        assert got[:2] == (statuses, idx), (rows, got)
+        # the exact loop over rows with several candidates gives the same
+        assert _walk(EXAMPLE_PANEL, [EXAMPLE_PANEL[i] for i in rows], max_rounds=0) == got, rows
+    # Each contig is walked on its own: contigs may come in another order than
+    # the panel's (popscle's merged file lists chr1 to chr22 in number order),
+    # and a row going backwards within its contig is still out of order.
+    two = [("chr1", 100, "A", "G"), ("chr1", 200, "C", "T"), ("chr2", 100, "G", "A"),
+           ("chr2", 200, "T", "C"), ("chr2", 200, "T", "C")]
+    for rows, want in [([2, 3, 0, 1], [U, I, U, U]), ([3, 2], [I, O]), ([2, 0, 1, 2], [U, U, U, O])]:
+        got = _walk(two, [two[i] for i in rows])
+        assert got[0] == want and got == _walk(two, [two[i] for i in rows], max_rounds=0), (rows, got)
+    assert _walk(two, [two[1], two[2], two[0]])[0] == [U, U, O]
+    # A chain of twins: each row's pick depends on the one before it.
+    panel = [("chr1", 100 + k // 2, "A", "G") for k in range(12)]
+    rows = [panel[k] for k in range(0, 12, 2)] + [panel[0]]
+    fast, exact = _walk(panel, rows), _walk(panel, rows, max_rounds=0)
+    assert fast == exact and fast[0] == [I] * 6 + [O], fast
+
+
+def _rows_table(path):
+    with gzip.open(path, "rt", newline="") as fh:
+        lines = fh.read().splitlines()
+    assert lines[0].split("\t") == ROWS_HEADER, lines[0]
+    return [dict(zip(ROWS_HEADER, ln.split("\t"))) for ln in lines[1:]]
+
+
+def test_row_map_fake_tree(w):
+    fake_pileup(w)
+    rec, ran = _record(w)
+    qc = _panel_paths(w)[0].parent
+    sha = json.loads(_panel_paths(w)[2].read_text())["panel_records_sha256"]
+    rows = _rows_table(qc / "rows.pileup.tsv.gz")
+    assert {r["panel_records_sha256"] for r in rows} == {sha} and {r["capture_id"] for r in rows} == {"cap1"}
+
+    def engine(name, col):
+        return [(int(r[col]), r["chrom"] + ":" + r["pos"], r["panel_record_idx"],
+                 int(r["n_candidate_parents"]), r["mapping_status"])
+                for r in rows if r["pileup_engine"] == name]
+
+    def want(records, file_rows, statuses):
+        return [(f, FAKE_PANEL[rec - 1][1] + ":" + str(FAKE_PANEL[rec - 1][2]),
+                 str(rec) if s in (U, R) else "", 2 if s == I else 1, s)
+                for f, rec, s in zip(file_rows, records, statuses)]
+
+    # cellsnp-lite: sites only, so the twins (records 5 and 6) cannot be named;
+    # it could not load records 4 (two ALT) and 12 (a deletion), and the walk
+    # passes over them.
+    sites_only = [U, U, U, I, I, U, U, U, U, U]
+    assert engine("cellsnp", "cellsnp_row") == want(
+        FAKE_CELLSNP_RECORDS, range(1, 11), sites_only)
+    # popscle: the same records, its own SNP ids from 0.
+    assert engine("popscle", "popscle_snp_id") == want(
+        FAKE_POPSCLE_RECORDS, range(0, 10), sites_only)
+    # variants.vcf: whole records, so each twin is resolved by its genotypes;
+    # the deletion's second row is a repeated emission of the scan.
+    assert engine("souporcell", "vartrix_row") == want(
+        FAKE_SCAN_RECORDS, range(1, 12), [U] * 10 + [R])
+    # The other two file-row columns are empty on every row.
+    for r in rows:
+        assert sum(r[c] != "" for c in ["cellsnp_row", "vartrix_row", "popscle_snp_id"]) == 1, r
+    emp = _rows_table(qc / "empties/rows.pileup.tsv.gz")
+    assert [(r["pileup_engine"], r["cellsnp_row"], r["panel_record_idx"], r["mapping_status"])
+            for r in emp] == [("cellsnp", str(i), str(rec), U)
+                              for i, rec in enumerate(FAKE_EMPTY_RECORDS, 1)], emp
+    assert assert_qc_tables_pass(qc / "rows.pileup.tsv.gz", qc / "empties/rows.pileup.tsv.gz") == 2
+    # The run record counts each engine's rows by status.
+    sets = rec["products"]["barcode_sets"]
+    zero = {s: 0 for s in [U, R, I, N, O]}
+    for s, e, by in [("cells", "cellsnp", {U: 8, I: 2}), ("cells", "popscle", {U: 8, I: 2}),
+                     ("cells", "souporcell", {U: 10, R: 1}), ("empties", "cellsnp", {U: 3})]:
+        rm = sets[s]["engines"][e]["row_map"]
+        assert rm == {"n_rows": sum(by.values()), "n_rows_by_status": dict(zero, **by),
+                      "n_rows_resolved_unique": by[U], "n_rows_equal_row_axis": True,
+                      "contig_order_matches_panel": True}, (s, e, rm)
+
+
+def test_row_map_hand_written_files(w):
+    # Engine files written by hand beside fake_pileup's tree, mapped by the
+    # row map's script against the tree's panel table.
+    fake_pileup(w)
+    w.snakemake(_panel_paths(w))
+    m = _row_map_module()
+    qc = _panel_paths(w)[0].parent
+    base = {"panel": str(qc / "panel.pileup.json"), "panel_records": str(qc / "panel_records.pileup.tsv.gz"),
+            "vcf": str(_config_path(w, "deps", "sites_vcf"))}
+
+    def run(cellsnp=None, variants=None, popscle=None):
+        inputs = dict(base)
+        if cellsnp is not None:
+            body = "".join(f"{c}\t{p}\t.\t{r}\t{a}\t.\tPASS\tAD=0;DP=1;OTH=0\n" for c, p, r, a in cellsnp)
+            _bgzip(w.path("hand_base.vcf.gz"), "##fileformat=VCFv4.2\n"
+                   "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" + body)
+            inputs["cellsnp"] = str(w.path("hand_base.vcf.gz"))
+        if variants is not None:
+            w.path("hand_variants.vcf").write_text(_vcf_header() + "".join(ln + "\n" for ln in variants))
+            inputs["souporcell"] = str(w.path("hand_variants.vcf"))
+        if popscle is not None:
+            _gz(w.path("hand_var.gz"), "#SNP_ID\tCHROM\tPOS\tREF\tALT\tAF\n" + "".join(
+                f"{i}\t{c}\t{p}\t{r}\t{a}\t0.5\n" for i, (c, p, r, a) in enumerate(popscle)))
+            inputs["popscle"] = str(w.path("hand_var.gz"))
+        out = w.path("hand") / "rows.pileup.tsv.gz"
+        out.parent.mkdir(exist_ok=True)
+        with open(w.path("hand.log"), "w") as log:
+            m.main("cap1", inputs, str(out), log)
+        assert_qc_tables_pass(out)
+        return [(r["pileup_engine"], r["panel_record_idx"], r["n_candidate_parents"],
+                 r["mapping_status"]) for r in _rows_table(out)]
+
+    site = [rec[1:5] for rec in FAKE_PANEL]   # (chrom, pos, ref, alt) of each record
+    line = [_vcf_line(i) for i in range(1, len(FAKE_PANEL) + 1)]
+    # One surviving twin (record 6 of 5 and 6): a sites-only file cannot name
+    # it; variants.vcf, which carries its genotypes, can.
+    assert run(cellsnp=[site[0], site[5], site[6]]) == [
+        ("cellsnp", "1", "1", U), ("cellsnp", "", "2", I), ("cellsnp", "7", "1", U)]
+    assert run(variants=[line[0], line[5], line[6]]) == [
+        ("souporcell", "1", "1", U), ("souporcell", "6", "1", U), ("souporcell", "7", "1", U)]
+    # A substituted row: a site the panel does not hold, and record 1's alleles
+    # with other genotypes in variants.vcf.
+    assert run(cellsnp=[site[0], ("chr1", 150, "A", "T"), site[6]])[1] == ("cellsnp", "", "0", N)
+    other = line[0].rsplit("\t", 3)[0] + "\t1/1\t1/1\t1/1"
+    assert run(variants=[other, line[1]]) == [
+        ("souporcell", "", "0", N), ("souporcell", "2", "1", U)]
+    # An unsorted row: record 2 after record 3.
+    assert run(popscle=[site[0], site[2], site[1], site[6]]) == [
+        ("popscle", "1", "1", U), ("popscle", "3", "1", U), ("popscle", "", "1", O),
+        ("popscle", "7", "1", U)]
+    # Records 3, 5 and 7: the two-ALT record 4 between them, which cellsnp-lite
+    # cannot load, is passed over (record 5 is one of the twins).
+    assert [r[3] for r in run(cellsnp=[site[2], site[4], site[6]])] == [U, I, U]
+    # Lower case in the engine's file matches the panel's upper case.
+    assert run(cellsnp=[("chr1", 100, "a", "g")]) == [("cellsnp", "1", "1", U)]
+    # popscle's contigs in another order than the panel's (chr2 before chr1),
+    # each in the panel's order: every row is resolved.
+    assert [r[3] for r in run(popscle=[site[7], site[8], site[0], site[1]])] == [U] * 4
+    # Empty engine files: a header and no row.
+    assert run(cellsnp=[], popscle=[]) == []
+    # All three engines in one table, ordered by engine then file row.
+    got = run(cellsnp=[site[0]], variants=[line[1]], popscle=[site[2]])
+    assert [r[0] for r in got] == ["cellsnp", "popscle", "souporcell"], got
 
 
 # --------------------------------------------------------------------------- #

@@ -211,6 +211,63 @@ The domain is the set of rows a table covers. A table of each set's barcodes giv
 | `engine_matrices` | every matrix of each engine that ran in the barcode set, popscle's `pileup.plp.gz` included |
 | `predemux_cells` | the barcodes of the capture's list (captures.csv `barcodes`), the `cells` set, as each engine's barcode file holds them |
 | `empties` | the barcodes of the empty-droplet selection, the `empties` set, as cellsnp-lite's barcode file holds them |
+| `engine_rows` | every row of each engine's site file in the barcode set |
+
+### The row map: `rows.pileup.tsv.gz`
+
+Each engine writes its own ordered subset of the panel, and a row number of one engine's file means nothing in another's. The row map says, for every row of each engine's site file, which panel record it is, how many it could be and how sure that is. Rules `qc_row_map` and `qc_row_map_empties` write it per capture and barcode set (the empties one in `empties/`). They read the engines' kept site files and the panel table, and for the souporcell engine the site VCF as well.
+
+| Column | Holds |
+|---|---|
+| `capture_id`, `pileup_engine` | The key's first two parts |
+| `cellsnp_row`, `vartrix_row`, `popscle_snp_id` | The row in its own file, one filled per row: the 1-based row of `cellSNP.base.vcf.gz` (the row of cellsnp-lite's matrices), of `variants.vcf` (the row of vartrix's matrices), or popscle's `SNP_ID` in `pileup.var.gz` as written, numbered from 0 |
+| `chrom`, `pos`, `ref`, `alt` | As the engine's file writes them, REF and ALT in upper case |
+| `panel_record_idx` | The panel record, filled for `unique` and `repeated_emission` rows only |
+| `n_candidate_parents` | The panel records equal to the row on what its file carries |
+| `mapping_status` | Below |
+| `panel_records_sha256` | The digest of the panel the rows were walked against, on every row |
+
+**What a row is matched on.** cellsnp-lite's and popscle's files hold sites only, so a row's candidates are the panel records with its CHROM, POS, REF and ALT (upper case). The souporcell engine's `variants.vcf` holds the panel's own record lines with every sample column, as the covered-variant scan copies them, so a row's candidates are the panel records whose whole line equals the row's. Two records of one allele with different carriers are told apart there, and a sites-only file cannot tell them apart.
+
+**The walk.** The rows are read in file order, and for each contig the walk keeps the furthest panel record it has reached. It moves to a row's candidate only forward on that row's contig. A file may list its contigs in another order than the panel's: popscle's merged `pileup.var.gz` lists chr1 to chr22 in number order (`merge_var.py`), whatever the panel's order. The run record says, per engine, whether a file's contig order matches the order of the panel's records (`contig_order_matches_panel`, against `products.panel.record_contig_order`).
+
+| `mapping_status` | Rule |
+|---|---|
+| `not_in_panel` | No candidate |
+| `unique` | One candidate, past the furthest record reached on its contig; the walk moves to it |
+| `one_of_identical_alleles` | Two or more candidates, one of them past the furthest record reached (the walk moves to the first such); or the row repeats the row above it, itself `one_of_identical_alleles` |
+| `repeated_emission` | One candidate, the row repeats the row above it, and that row is `unique` or `repeated_emission`; the walk does not move |
+| `out_of_order` | Candidates, none past the furthest record reached, and not a repeat as above |
+
+A row repeats the row above it when the two are equal on what the file carries. The covered-variant scan writes a record once for each run of in-range depth among its tested positions, so a deletion can appear on two consecutive rows of `variants.vcf`: the first is `unique` and the second `repeated_emission`, with the same `panel_record_idx`.
+
+After a forward jump, `out_of_order` falls on the row that is in panel order, not on the row that jumped: rows for records 6, 11 and 7, in that order, read `unique`, `unique` and `out_of_order`.
+
+**A worked example.** A panel of five records, and five rows of a sites-only file:
+
+| Panel record | Site |
+|---|---|
+| 1 | chr1:100 A>G |
+| 2 | chr1:200 C>T (copy 1) |
+| 3 | chr1:200 C>T (copy 2, other carriers) |
+| 4 | chr1:300 G>A |
+| 5 | chr1:400 T>C |
+
+| Row | Site | Candidates | Furthest record before | Status | `panel_record_idx` |
+|---|---|---|---|---|---|
+| 1 | chr1:200 C>T | 2, 3 | none | `one_of_identical_alleles` | |
+| 2 | chr1:400 T>C | 5 | 2 | `unique` | 5 |
+| 3 | chr1:400 T>C | 5 | 5 | `repeated_emission` | 5 |
+| 4 | chr1:300 G>A | 4 | 5 | `out_of_order` | |
+| 5 | chr1:500 A>C | none | 5 | `not_in_panel` | |
+
+A sum by panel record over `unique` rows counts record 5 once, while every row is still listed. Rows 1, 3, 4 and 5 are counted beside the result.
+
+**For a later table.** A table keyed by an engine's own file row takes `panel_record_idx` and `mapping_status` from the row map. A sum by panel record, and a join of two engines on `panel_record_idx`, take only rows whose status is `unique` in each engine, and count every other row beside the result. A `repeated_emission` row carries `panel_record_idx` too, so a table that keeps the rows with a filled index, rather than the `unique` rows, counts a record written twice twice. `n_candidate_parents` says how many records a `one_of_identical_alleles` row could be.
+
+The run record gives each engine's rows by status under `products.barcode_sets.<set>.engines.<engine>.row_map`, with `n_rows_resolved_unique` (the rows a sum by panel record may take, one per record), whether the file lists its contigs in the panel's order and whether the map's rows equal the engine's row axis.
+
+The walk is vectorised: candidates come from a sort of the keys, the furthest record reached is a running maximum per contig, and the picks of rows with several candidates come from a pass repeated until it settles, with a loop over those rows alone if it does not.
 
 ## The run record: `run.json`
 
@@ -239,6 +296,7 @@ The record holds no time stamp and no path that the config does not give as writ
 | `...engines.<engine>.barcode_axis` | `file`, `n_barcodes`, the two barcode digests, `order_against_list` (`same`, `sorted` or `other`), `members_equal_list`, `n_not_in_list`, `n_list_not_in_axis`, `n_repeated` |
 | `...engines.<engine>.matrices.<file>` | `n_rows`, `n_cols` and `n_entries` from the size line, and whether they equal the row axis, the barcode axis and the file's entry lines |
 | `...engines.<engine>.producer` | `n_logs_expected`, `n_logs_read`, `log_sha256` (by the log's file name), `version`, `options`, `bam` and `from_logs`: each a value from a kept log or `unavailable_in_source_run` |
+| `...engines.<engine>.row_map` | The row map's rows of the engine: `n_rows`, `n_rows_by_status`, `n_rows_resolved_unique`, `contig_order_matches_panel`, `n_rows_equal_row_axis` |
 | `tables.<path>` | Each declared table: `n_rows`, `sha256`, `domain` |
 | `qc_files.<path>` | Each declared QC file that is not a table: `sha256` |
 
@@ -284,6 +342,8 @@ Snakemake runs a copy of the script from `.snakemake/scripts/`, so a script find
 `qc_io.iter_mtx(path)` streams a MatrixMarket file in chunks of integer triplets, and `qc_io.read_mtx_header(path)` reads its size line. Neither checks the entries against the size line or the matrix's axes; the script that reads a matrix does.
 
 `qc_io.sha256_and_lines(path)` gives a file's digest and its line count from one read. `qc_io.read_barcode_list(path)` reads a one-barcode-per-line file (the capture's list, cellsnp-lite's `cellSNP.samples.tsv`, the souporcell engine's `barcodes.tsv`) and `qc_io.read_popscle_barcodes(path)` the `BARCODE` column of popscle's `pileup.cel.gz`, each in file order.
+
+The engines' row axes, in file order: `qc_io.read_vcf_sites(path)` gives CHROM, POS, REF and ALT (upper case) of a VCF (`cellSNP.base.vcf.gz`, `variants.vcf`, a panel), `qc_io.read_popscle_var(path)` the same with `popscle_snp_id` from `pileup.var.gz`, and `qc_io.vcf_line_hashes(path)` a 64-bit hash of each record line as written. `qc_io.count_leading_lines(path)` counts a file's header lines.
 
 `write_table` sorts and formats the frame by the dictionary and refuses, naming the column and the first bad value, every table the check below would fail. A table is named by its file, as the check names it. The writer also refuses a float of 2^53 or more in an `int` column, since such a float may not be the integer it stood for. It judges a share by the value it will write: a share outside 0 to 1 by a rounding residue (up to 1e-12) is written as 0 or 1, so the residue does not stop a rule. It converts each column once and lets pandas write the sorted rows in chunks, so its memory stays near that of the frame. `read_table` casts each column from the dictionary and checks nothing else.
 

@@ -213,3 +213,12 @@ set-resources:
     threads: 1
     mem: "2GB"
     runtime: 30
+  # The row map (rules/qc.smk): one walk per engine site file of the capture.
+  qc_row_map:
+    threads: 1
+    mem: "4GB"
+    runtime: 30
+  qc_row_map_empties:
+    threads: 1
+    mem: "4GB"
+    runtime: 30

@@ -462,6 +462,96 @@ def read_popscle_barcodes(path):
 
 
 # --------------------------------------------------------------------------- #
+# The engines' row axes
+# --------------------------------------------------------------------------- #
+def count_leading_lines(path, prefix="#"):
+    """The number of lines at the top of a file (`.gz` aware) that start with
+    `prefix`: a VCF's header, a popscle file's header line."""
+    n = 0
+    with _open_text(path) as fh:
+        for line in fh:
+            if not line.startswith(prefix):
+                break
+            n += 1
+    return n
+
+
+def _upper(cat):
+    """A categorical of allele strings with its words in upper case."""
+    words, inverse = np.unique(np.asarray(cat.cat.categories.astype(str).str.upper(),
+                                          dtype=object), return_inverse=True)
+    codes = np.where(cat.cat.codes.to_numpy() < 0, -1,
+                     inverse.astype(np.int32)[cat.cat.codes.to_numpy()])
+    return pd.Series(pd.Categorical.from_codes(codes, categories=pd.Index(words, dtype=object)),
+                     index=cat.index)
+
+
+def read_vcf_sites(path, chunk_rows=1_000_000):
+    """The records of a VCF (plain, gzip or BGZF) in file order, as a frame of
+    chrom, pos, ref and alt: CHROM and POS as written, REF and ALT in upper
+    case, text as categoricals. Reads cellsnp-lite's cellSNP.base.vcf.gz, the
+    souporcell engine's variants.vcf and a panel VCF. Line n of the frame is
+    record n of the file."""
+    head = count_leading_lines(path)
+    cols = {0: "chrom", 1: "pos", 3: "ref", 4: "alt"}
+    try:
+        reader = pd.read_csv(path, sep="\t", header=None, skiprows=head, usecols=list(cols),
+                             dtype={0: "category", 1: "int64", 3: "category", 4: "category"},
+                             keep_default_na=False, na_filter=False, quoting=csv.QUOTE_NONE,
+                             engine="c", chunksize=chunk_rows)
+        parts = [c.rename(columns=cols) for c in reader]
+    except pd.errors.EmptyDataError:
+        parts = []
+    if not parts:
+        empty = pd.Categorical([], categories=pd.Index([], dtype=object))
+        return pd.DataFrame({"chrom": empty, "pos": np.zeros(0, np.int64), "ref": empty,
+                             "alt": empty.copy()})
+    union = pd.api.types.union_categoricals
+    out = pd.DataFrame({
+        "chrom": union([p["chrom"] for p in parts]),
+        "pos": np.concatenate([p["pos"].to_numpy() for p in parts]),
+        "ref": union([p["ref"] for p in parts]),
+        "alt": union([p["alt"] for p in parts]),
+    })
+    out["ref"], out["alt"] = _upper(out["ref"]), _upper(out["alt"])
+    return out
+
+
+def vcf_line_hashes(path, chunk_rows=100_000):
+    """A 64-bit hash of each record line of a VCF as written (every column, its
+    line end left out), in file order, as uint64. Two lines with equal text
+    have equal hashes; a caller that matches lines on them also matches the
+    allele columns, so two different records would have to share CHROM, POS,
+    REF, ALT and a hash. Reads the file in chunks of `chunk_rows` lines, since
+    a line holds every sample column; no line is kept."""
+    head = count_leading_lines(path)
+    out = []
+    try:
+        reader = pd.read_csv(path, sep="\x1f", header=None, skiprows=head, names=["line"],
+                             dtype={"line": object}, keep_default_na=False, na_filter=False,
+                             quoting=csv.QUOTE_NONE, engine="c", chunksize=chunk_rows)
+        for chunk in reader:
+            out.append(pd.util.hash_array(chunk["line"].to_numpy(dtype=object)))
+    except pd.errors.EmptyDataError:
+        pass
+    return np.concatenate(out) if out else np.zeros(0, np.uint64)
+
+
+def read_popscle_var(path):
+    """popscle's merged pileup.var.gz in file order: popscle_snp_id (its
+    #SNP_ID as written, numbered from 0, the id pileup.plp.gz uses), chrom,
+    pos, and ref and alt in upper case."""
+    var = pd.read_csv(path, sep="\t", usecols=["#SNP_ID", "CHROM", "POS", "REF", "ALT"],
+                      dtype={"#SNP_ID": "int64", "CHROM": "category", "POS": "int64",
+                             "REF": "category", "ALT": "category"},
+                      keep_default_na=False, na_filter=False, quoting=csv.QUOTE_NONE)
+    out = pd.DataFrame({"popscle_snp_id": var["#SNP_ID"].to_numpy(), "chrom": var["CHROM"],
+                        "pos": var["POS"].to_numpy()})
+    out["ref"], out["alt"] = _upper(var["REF"]), _upper(var["ALT"])
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Reading a table
 # --------------------------------------------------------------------------- #
 def read_table(path, table=None, dictionary=None):
