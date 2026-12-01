@@ -159,7 +159,14 @@ cells and whose Gene Expression UMI total lies in `params.empties.umi_window`
 `results/empties/selection/<capture_id>/barcodes.tsv.gz` and `summary.csv`
 (`n_selected`, UMI quantiles, the window used). Everything about the empties set
 lives under `results/empties/` (and `logs/empties/`), never inside the cells
-output. The rule runs only when its outputs are requested.
+output. The rule runs only when its outputs are requested. Under `qc: true`,
+rule `qc_empties_selection` records that choice in
+`<outs.qc>/<platform>/<capture_id>/empties/`: the UMIs of every barcode from the
+window's lower bound up and every barcode by UMI bin, with the window the
+selector used. The capture's `run.json` then holds the window's share of the
+UMIs outside the list and checks against the selector's files, beside the
+selected list's digest and its check against the empties pileup
+([`docs/qc_tables.md`](docs/qc_tables.md)).
 
 To pile up the soup, set `barcode_sets: [cells, empties]` (default `[cells]`).
 The `empties` set runs the **cellsnp engine only** (popscle and souporcell

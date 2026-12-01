@@ -13,8 +13,10 @@ It says what this QC run is and what it read, in two parts kept apart:
              and for each barcode set and each engine with
              kept outputs the digest and line count of every file read, the
              row and barcode axes, each matrix's size line against those axes,
-             and the producer's facts where a kept log gives them. A fact no
-             kept file gives is written "unavailable_in_source_run".
+             and the producer's facts where a kept log gives them; for the
+             empties set also how its barcodes were chosen
+             (qc_empties_selection.selection_block). A fact no kept file
+             gives is written "unavailable_in_source_run".
 
 Then `tables` lists each QC table of the capture with its rows, digest and
 domain, `qc_files` each other declared QC file with its digest, and `run_id`
@@ -41,6 +43,7 @@ import time
 import numpy as np
 import pandas as pd
 
+import qc_empties_selection
 import qc_io
 
 MODULE = "sc_pileup"
@@ -471,6 +474,17 @@ def main(capture_id, platform, spec, inputs, output, module_dir, consumer_commit
                     summary["n_rows"] == block["engines"][engine]["row_axis"]["n_rows"])
                 block["engines"][engine]["row_map"] = summary
             print(f"{set_name} {engine}: read {len(e['files'])} files", file=log, flush=True)
+        if "selection" in s:
+            # How the empties set was chosen, from qc_empties_selection's tables.
+            sel = s["selection"]
+            block["selection"] = qc_empties_selection.selection_block(
+                tables[set_name + "/droplets.pileup.empties.tsv.gz"],
+                tables[set_name + "/umi_bins.pileup.empties.tsv"],
+                sel["summary"], sel["raw_matrix"], sel["barcode_list"], listed,
+                spec["config"]["parameters"]["empties"]["umi_window"])
+            print(f"{set_name} selection: checks "
+                  + ", ".join(f"{k} {c['status']}" for k, c in
+                              block["selection"]["checks"].items()), file=log, flush=True)
         products["barcode_sets"][set_name] = block
     record = {
         "module": MODULE,

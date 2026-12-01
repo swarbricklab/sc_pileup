@@ -628,6 +628,7 @@ QC_ALLOWED_RULES = {
     "qc_run_record",
     "qc_row_map",
     "qc_row_map_empties",
+    "qc_empties_selection",
 }
 # The QC rules among them that are costly to run again, such as one that reads
 # the BAM: an edit to one, or to a file it runs or reads, would re-run it on
@@ -3123,12 +3124,13 @@ def _panel_workdir(w, vcf_text):
 def test_panel_records_fake_panel(w):
     fake_pileup(w)
     # On the finished tree a dry run plans the two panel rules once, beside the
-    # metrics rules, the pileup tables and the run record, and nothing that piles.
+    # metrics rules, the pileup tables, the run record and the empties set's
+    # tables, and nothing that piles.
     plan, out = planned_rules(w)
     assert plan == {"all": 1, "capture_metrics": 1, "cohort_metrics": 1,
                     "collect_pileup_tables": 1, "qc_panel_axis": 1, "qc_panel_records": 1,
                     "qc_bam_header": 1, "qc_run_record": 1, "qc_row_map": 1,
-                    "qc_row_map_empties": 1}, out
+                    "qc_row_map_empties": 1, "qc_empties_selection": 1}, out
     paths = _panel_paths(w)
     res = w.snakemake(paths)
     assert _ran(res) == ["qc_panel_axis", "qc_panel_records"], res.stdout + res.stderr
@@ -3758,8 +3760,9 @@ def test_scan_depth_reads_what_the_scan_reads(w):
 # The run record (rules qc_bam_header and qc_run_record)
 # --------------------------------------------------------------------------- #
 UNAVAILABLE = "unavailable_in_source_run"
-RUN_RECORD_RULES = ["collect_pileup_tables", "qc_bam_header", "qc_panel_axis",
-                    "qc_panel_records", "qc_row_map", "qc_row_map_empties", "qc_run_record"]
+RUN_RECORD_RULES = ["collect_pileup_tables", "qc_bam_header", "qc_empties_selection",
+                    "qc_panel_axis", "qc_panel_records", "qc_row_map", "qc_row_map_empties",
+                    "qc_run_record"]
 
 
 def _run_json(w, capture="cap1", platform="short"):
@@ -3907,7 +3910,9 @@ def test_run_record_fake_tree(w):
                "empties/matrices.pileup.tsv": "engine_matrices",
                "empties/cells.pileup.tsv.gz": "empties",
                "rows.pileup.tsv.gz": "engine_rows",
-               "empties/rows.pileup.tsv.gz": "engine_rows"}
+               "empties/rows.pileup.tsv.gz": "engine_rows",
+               "empties/droplets.pileup.empties.tsv.gz": "raw_matrix_from_lower_bound",
+               "empties/umi_bins.pileup.empties.tsv": "raw_matrix_umi_bins"}
     assert rec["tables"] == {
         rel: {"n_rows": _file_bytes(qc / rel).count(b"\n") - 1, "domain": domain,
               "sha256": _file_sha(qc / rel)} for rel, domain in domains.items()}, rec["tables"]
@@ -3924,7 +3929,7 @@ def test_run_record_fake_tree(w):
     time.sleep(1.1)
     _, ran = _record(w, ["--forcerun=qc_run_record"])
     assert ran == ["qc_bam_header", "qc_run_record"] and _run_json(w).read_bytes() == first, ran
-    assert assert_qc_tables_pass(*(qc / rel for rel in domains)) == 8
+    assert assert_qc_tables_pass(*(qc / rel for rel in domains)) == 10
 
 
 def test_run_record_reads_kept_logs(w):
@@ -4116,7 +4121,8 @@ def test_run_record_one_engine_and_supplied_ids(w):
     rows = [dict(caps.iloc[0], bam_object_id="md5:00ff")]
     w.write_captures(rows, list(caps.columns) + ["bam_object_id"])
     rec, ran = _record(w)
-    assert ran == [r for r in RUN_RECORD_RULES if r != "qc_row_map_empties"], ran
+    assert ran == [r for r in RUN_RECORD_RULES
+                   if r not in ("qc_row_map_empties", "qc_empties_selection")], ran
     assert rec["collector"]["config"]["engines"] == ["cellsnp"]
     assert rec["collector"]["consumer_commit"] == "0123abc"
     assert rec["products"]["bam"]["object_id"] == "md5:00ff"
@@ -4377,6 +4383,249 @@ def test_row_map_hand_written_files(w):
     # All three engines in one table, ordered by engine then file row.
     got = run(cellsnp=[site[0]], variants=[line[1]], popscle=[site[2]])
     assert [r[0] for r in got] == ["cellsnp", "popscle", "souporcell"], got
+# The empties set's selection (rule qc_empties_selection, and the empties set's
+# selection block of run.json)
+# --------------------------------------------------------------------------- #
+EMPTIES_TABLES = ["droplets.pileup.empties.tsv.gz", "umi_bins.pileup.empties.tsv"]
+DROPLETS_HEADER = ["capture_id", "barcode", "n_umi_gex", "in_barcode_list", "in_window",
+                   "is_selected"]
+UMI_BINS_HEADER = ["capture_id", "umi_bin_lo", "umi_bin_hi", "bin_in_window",
+                   "n_barcodes_outside_list", "n_umi_outside_list", "n_barcodes_in_list",
+                   "n_umi_in_list"]
+# The finished tree of fake_pileup: the unit raw matrix (RAW_GEX_TOTALS), the
+# list FAKE_CELLS and the selector's window [10, 100]. Written by hand from the
+# matrix. CGCG-1 (no gene-expression UMI, 20 antibody UMIs) and CTCT-1 (1 UMI)
+# are below the lower bound and outside the list, so they have no row.
+FAKE_DROPLETS_TABLE = [
+    ["AAAA-1", 500, "true", "false", "false"],   # in the list, above the window
+    ["ACAC-1", 100, "false", "true", "true"],    # the window's upper edge
+    ["AGAG-1", 101, "false", "false", "false"],  # one above the upper edge
+    ["ATAT-1", 40, "false", "true", "true"],     # its 300 antibody UMIs are not counted
+    ["CACA-1", 55, "false", "true", "true"],
+    ["CCCC-1", 50, "true", "true", "false"],     # in the window, but in the list
+    ["GGGG-1", 9, "true", "false", "false"],     # in the list, below the lower bound
+    ["TTTT-1", 10, "true", "true", "false"],     # the window's lower edge, in the list
+]
+FAKE_UMI_BINS_TABLE = [  # lo, hi, in window, outside the list (barcodes, UMIs), in it
+    [0, 0, "false", 1, 0, 0, 0],
+    [1, 1, "false", 1, 1, 0, 0],
+    [2, 4, "false", 0, 0, 0, 0],
+    [5, 9, "false", 0, 0, 1, 9],
+    [10, 19, "true", 0, 0, 1, 10],
+    [20, 49, "true", 1, 40, 0, 0],
+    [50, 99, "true", 1, 55, 1, 50],
+    [100, 100, "true", 1, 100, 0, 0],               # the window ends at 100
+    [101, 199, "false", 1, 101, 0, 0],
+    [200, 499, "false", 0, 0, 0, 0],
+    [500, 999, "false", 0, 0, 1, 500],
+]
+EMPTIES_SELECTED = "ACAC-1\nATAT-1\nCACA-1\n"
+EMPTIES_SUMMARY_FIELDS = ["n_raw_barcodes", "n_cell_barcodes", "n_cell_barcodes_in_window",
+                          "n_selected", "total_umis_selected"]
+
+
+def _empties_paths(w, capture="cap1", platform="short"):
+    """The two tables of a capture's empties/ QC folder, under outs.qc (default
+    <outs.root>/qc) of w's written config."""
+    outs = yaml.safe_load(w.path("config.yaml").read_text())["outs"]
+    d = w.root / (outs.get("qc") or Path(outs["root"]) / "qc") / platform / capture / "empties"
+    return [d / name for name in EMPTIES_TABLES]
+
+
+def _empties_tables_text(paths):
+    with gzip.open(paths[0], "rt", newline="") as fh:
+        return fh.read(), paths[1].read_text()
+
+
+def _window_counts(below, inside, above):
+    return {name: {"n_barcodes": n, "n_umi": u}
+            for name, (n, u) in [("below_window", below), ("in_window", inside),
+                                 ("above_window", above)]}
+
+
+def _selector_list_check(n_selector=3, n_recomputed=3, only_selector=0, only_recomputed=0,
+                         same=True):
+    return {"status": "equal" if not only_selector and not only_recomputed else "differ",
+            "n_barcodes_selector": n_selector, "n_barcodes_recomputed": n_recomputed,
+            "n_only_selector": only_selector, "n_only_recomputed": only_recomputed,
+            "is_sorted_selector": True, "same_order": same}
+
+
+def _fake_selection_block():
+    """run.json's empties selection on the finished tree of fake_pileup, by hand."""
+    raw = DATA / "raw_matrix"
+    return {
+        "method": "umi_window", "umi_window": [10, 100],
+        "umi_window_source": "select_empty_barcodes summary.csv",
+        "umi_window_includes_ends": True, "config_umi_window_status": "same",
+        "feature_types_counted": ["Gene Expression"], "leaves_out": "barcode_list",
+        "raw_matrix": {
+            "n_barcodes": 10, "n_features": 4, "n_features_counted": 3,
+            "feature_type_column": True,
+            "feature_types": {"Antibody Capture": 1, "Gene Expression": 3},
+            "n_entries": 15, "size_line_equals_axes": True,
+            "barcodes_sha256": _sha((raw / "barcodes.tsv").read_text()),
+            "features_sha256": _sha((raw / "features.tsv").read_text())},
+        "barcode_list": {"n_rows": 4, "n_barcodes": 4, "n_in_raw_matrix": 4,
+                         "n_not_in_raw_matrix": 0},
+        "counts": {"outside_list": _window_counts((2, 1), (3, 195), (1, 101)),
+                   "in_list": _window_counts((1, 9), (2, 60), (1, 500))},
+        # 195 / (195 + 101), and 195 / (1 + 195 + 101)
+        "share_umi_in_window": {"of_outside_list_from_lower_bound": 0.658784,
+                                "of_outside_list": 0.656566},
+        "checks": {
+            "selector_list": _selector_list_check(),
+            "selector_summary": {"status": "equal", "fields": EMPTIES_SUMMARY_FIELDS,
+                                 "fields_that_differ": []}},
+    }
+
+
+def test_empties_selection_tables_and_record(w):
+    dirs = fake_pileup(w)
+    paths = _empties_paths(w)
+    res = w.snakemake(paths)
+    assert _ran(res) == ["qc_empties_selection"], res.stdout + res.stderr
+    droplets, bins = _empties_tables_text(paths)
+    assert droplets == _tsv(DROPLETS_HEADER, FAKE_DROPLETS_TABLE), droplets
+    assert bins == _tsv(UMI_BINS_HEADER, FAKE_UMI_BINS_TABLE), bins
+    assert assert_qc_tables_pass(*paths) == 2
+    assert sum(r[3] + r[5] for r in FAKE_UMI_BINS_TABLE) == len(RAW_GEX_TOTALS)
+    # The run record: the selection's facts and checks under the empties set;
+    # the selected list's digest and the pileup's barcode axis are its own.
+    rec, _ = _record(w)
+    sets = rec["products"]["barcode_sets"]
+    assert sets["empties"]["selection"] == _fake_selection_block(), sets["empties"]["selection"]
+    assert "selection" not in sets["cells"]
+    assert sets["empties"]["barcode_list"]["barcode_axis_sha256"] == _sha(EMPTIES_SELECTED)
+    ax = sets["empties"]["engines"]["cellsnp"]["barcode_axis"]
+    assert (ax["members_equal_list"], ax["order_against_list"]) == (True, "same"), ax
+    assert ax["barcode_axis_sha256"] == _sha(EMPTIES_SELECTED)
+    # Byte-identical on a second run, and outside Snakemake on the same inputs.
+    first = [p.read_bytes() for p in paths]
+    time.sleep(1.1)
+    w.snakemake(paths, extra=["--forcerun=qc_empties_selection"])
+    assert [p.read_bytes() for p in paths] == first
+    cli = w.path("cli")
+    cli.mkdir()
+    subprocess.run([sys.executable, str(SCRIPTS / "qc_empties_selection.py"), "cap1",
+                    str(w.path("raw_feature_bc_matrix")), str(w.path("barcodes.tsv.gz")),
+                    str(dirs["empties_selection"] / "summary.csv")]
+                   + [str(cli / n) for n in EMPTIES_TABLES],
+                   check=True, capture_output=True, text=True)
+    assert [(cli / n).read_bytes() for n in EMPTIES_TABLES] == first
+
+
+def test_empties_selection_checks_are_recorded(w):
+    # A selector list or summary that no longer matches its inputs, and a config
+    # window that differs from the selector's, are recorded values; the jobs
+    # succeed. Only QC rules run (_record), so the edited files are read as they
+    # are and nothing is piled again.
+    dirs = fake_pileup(w)
+    sel = dirs["empties_selection"]
+    _record(w)
+    _gz(sel / "barcodes.tsv.gz", "ACAC-1\nATAT-1\n")            # CACA-1 removed
+    rec, ran = _record(w, ["--forcerun=qc_run_record"])
+    emp = rec["products"]["barcode_sets"]["empties"]
+    checks = emp["selection"]["checks"]
+    assert checks["selector_list"] == _selector_list_check(2, 3, only_recomputed=1,
+                                                           same=False), checks
+    assert checks["selector_summary"]["status"] == "equal"     # the summary was not edited
+    ax = emp["engines"]["cellsnp"]["barcode_axis"]
+    assert (ax["members_equal_list"], ax["n_not_in_list"]) == (False, 1), ax   # the pileup's file
+    # A summary whose UMI total differs from the raw matrix's.
+    _gz(sel / "barcodes.tsv.gz", EMPTIES_SELECTED)
+    summary = sel / "summary.csv"
+    original = summary.read_text()
+    summary.write_text(original.replace(",3,195,", ",3,196,"))
+    rec, ran = _record(w, ["--forcerun=qc_run_record"])
+    assert "qc_empties_selection" in ran, ran                 # summary.csv is its input
+    checks = rec["products"]["barcode_sets"]["empties"]["selection"]["checks"]
+    assert checks["selector_list"]["status"] == "equal"
+    assert checks["selector_summary"] == {"status": "differ", "fields": EMPTIES_SUMMARY_FIELDS,
+                                          "fields_that_differ": ["total_umis_selected"]}, checks
+    # The config's window changed after the selector ran: the tables and the
+    # selection keep the selector's window, and the record says the two differ.
+    summary.write_text(original)
+    tables = [p.read_bytes() for p in _empties_paths(w)]
+    write_fake_config(w, {"params": {"empties": {"umi_window": [5, 50]}}})
+    rec, ran = _record(w, ["--forcerun=qc_empties_selection"])
+    selection = rec["products"]["barcode_sets"]["empties"]["selection"]
+    assert (selection["umi_window"], selection["config_umi_window_status"]) == (
+        [10, 100], "differs"), selection
+    assert rec["collector"]["config"]["parameters"]["empties"]["umi_window"] == [5, 50]
+    assert [p.read_bytes() for p in _empties_paths(w)] == tables
+    assert selection["checks"]["selector_list"]["status"] == "equal"
+
+
+def test_empties_selection_planned_with_the_empties_set(w):
+    fake_pileup(w)
+    plan, out = planned_rules(w)                      # FAKE_CONFIG: qc, cells and empties
+    assert plan.get("qc_empties_selection") == 1, out
+    for overrides in [{"barcode_sets": ["cells"]}, {"qc": False}]:
+        write_fake_config(w, overrides)
+        plan, out = planned_rules(w)
+        assert "qc_empties_selection" not in plan, (overrides, out)
+
+
+def test_empties_selection_window_edges_and_feature_types(w):
+    # The selector and the tables run on the unit raw matrix with a window off
+    # the bins' 1, 2, 5 steps, and a list that holds a barcode the raw matrix
+    # does not; the selection block is read from them. Then the features file
+    # loses its type column, and every feature is counted, the antibody rows
+    # included, by both the selector and the tables.
+    import qc_empties_selection
+    _empties_workdir(w)
+    _gz(w.path("barcodes.tsv.gz"), "AAAA-1\nCCCC-1\nZZZZ-1\n")  # ZZZZ-1: not in the raw matrix
+    w.write_config({"qc": True, "params": {"empties": {"umi_window": [40, 55]}}})
+    paths = _empties_paths(w)
+    res = w.snakemake(paths)
+    assert _ran(res) == ["qc_empties_selection", "select_empty_barcodes"], res.stdout + res.stderr
+    droplets, bins = _empties_tables_text(paths)
+    assert droplets == _tsv(DROPLETS_HEADER, [
+        ["AAAA-1", 500, "true", "false", "false"],
+        ["ACAC-1", 100, "false", "false", "false"],
+        ["AGAG-1", 101, "false", "false", "false"],
+        ["ATAT-1", 40, "false", "true", "true"],     # the lower edge
+        ["CACA-1", 55, "false", "true", "true"],     # the upper edge
+        ["CCCC-1", 50, "true", "true", "false"],
+    ]), droplets
+    assert [ln.split("\t")[1:4] for ln in bins.splitlines()[1:]] == [
+        ["0", "0", "false"], ["1", "1", "false"], ["2", "4", "false"], ["5", "9", "false"],
+        ["10", "19", "false"], ["20", "39", "false"], ["40", "49", "true"],
+        ["50", "55", "true"], ["56", "99", "false"], ["100", "199", "false"],
+        ["200", "499", "false"], ["500", "999", "false"]], bins
+    assert assert_qc_tables_pass(*paths) == 2
+    sel = w.out / "empties/selection/cap1"
+
+    def block(window):
+        return qc_empties_selection.selection_block(
+            paths[0], paths[1], sel / "summary.csv", w.path("raw_feature_bc_matrix"),
+            w.path("barcodes.tsv.gz"), read_barcodes(sel / "barcodes.tsv.gz"), window)
+
+    b = block([40, 55])
+    assert b["barcode_list"] == {"n_rows": 3, "n_barcodes": 3, "n_in_raw_matrix": 2,
+                                 "n_not_in_raw_matrix": 1}, b["barcode_list"]
+    assert b["counts"]["outside_list"]["in_window"] == {"n_barcodes": 2, "n_umi": 95}
+    assert {k: c["status"] for k, c in b["checks"].items()} == {
+        "selector_list": "equal", "selector_summary": "equal"}, b["checks"]
+    assert b["config_umi_window_status"] == "same" and block([10, 100])[
+        "config_umi_window_status"] == "differs"
+    # No type column: ATAT-1 has 340 UMIs and leaves the window, AAAA-1 has 507.
+    raw = w.path("raw_feature_bc_matrix")
+    feats = [ln.split("\t")[:2] for ln in (DATA / "raw_matrix/features.tsv").read_text().splitlines()]
+    _gz(raw / "features.tsv.gz", "".join("\t".join(f) + "\n" for f in feats))
+    shutil.rmtree(w.out / "empties/selection")
+    for p in paths:
+        p.unlink()
+    res = w.snakemake(paths)
+    assert _ran(res) == ["qc_empties_selection", "select_empty_barcodes"], res.stdout + res.stderr
+    droplets, _ = _empties_tables_text(paths)
+    assert "\tATAT-1\t340\tfalse\tfalse\tfalse\n" in droplets
+    assert "\tAAAA-1\t507\ttrue\tfalse\tfalse\n" in droplets
+    assert read_barcodes(sel / "barcodes.tsv.gz") == ["CACA-1"]
+    b = block([40, 55])
+    assert (b["feature_types_counted"], b["raw_matrix"]["n_features_counted"]) == ("all", 4)
+    assert b["checks"]["selector_list"]["status"] == "equal"
 
 
 # --------------------------------------------------------------------------- #

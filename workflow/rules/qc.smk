@@ -442,6 +442,16 @@ def _run_record_sets(wildcards):
                 str(rules.select_empty_barcodes.output.barcodes), capture_id=cid
             )[0],
             "engines": {"cellsnp": _engine_spec("cellsnp", "empties", plat, cid)},
+            # What the selection's facts are read from besides its two tables
+            # (rule qc_empties_selection): the selector's summary.csv, the raw
+            # matrix and the capture's list.
+            "selection": {
+                "summary": expand(
+                    str(rules.select_empty_barcodes.output.summary), capture_id=cid
+                )[0],
+                "raw_matrix": raw_matrix_input(wildcards),
+                "barcode_list": str(captures.loc[cid, "barcodes"]),
+            },
         }
     return sets
 
@@ -470,6 +480,9 @@ def _run_record_inputs(wildcards):
         "sites_vcf": sites_vcf_input(wildcards),
         "bam_header": qc_path(plat, cid, "bam_header.sam"),
         "barcode_lists": [s["barcode_list"] for s in sets.values()],
+        "selection": [
+            f for s in sets.values() for f in s.get("selection", {}).values()
+        ],
         "products": [
             f for s in sets.values() for e in s["engines"].values() for f in e["files"]
         ],
@@ -557,3 +570,43 @@ use rule qc_row_map as qc_row_map_empties with:
         qc_path("{platform}", "{capture_id}", "rows.pileup.tsv.gz", "empties"),
     log:
         logs / "qc/{platform}/{capture_id}/empties/row_map.log",
+
+
+# --- The empties set: how its barcodes were chosen ----------------------------
+# select_empty_barcodes (rules/empties.smk) keeps the selected list and a
+# one-row summary.csv with the window it used, and discards every barcode's UMI
+# total. This rule reads what the selector read (the capture's raw matrix and
+# barcode list) and its summary.csv, counts each barcode's gene-expression UMIs
+# again in the same way, and writes two tables in the capture's empties/ QC
+# folder (docs/qc_tables.md). The window comes from summary.csv, so the tables
+# describe the selection that was made; the config's window is in run.json's
+# collector. The run record reads both tables and writes the selection's facts
+# and checks under products.barcode_sets.empties.selection. The rule writes
+# nothing beside the selector, so the selector and the empties pileup are not
+# planned again.
+qc_table(
+    "droplets.pileup.empties.tsv.gz",
+    "raw_matrix_from_lower_bound",
+    barcode_sets=("empties",),
+)
+qc_table(
+    "umi_bins.pileup.empties.tsv", "raw_matrix_umi_bins", barcode_sets=("empties",)
+)
+
+
+rule qc_empties_selection:
+    input:
+        raw_matrix=raw_matrix_input,
+        cell_barcodes=lookup("barcodes"),
+        summary=rules.select_empty_barcodes.output.summary,
+    output:
+        droplets=qc_path(
+            "{platform}", "{capture_id}", "droplets.pileup.empties.tsv.gz", "empties"
+        ),
+        umi_bins=qc_path(
+            "{platform}", "{capture_id}", "umi_bins.pileup.empties.tsv", "empties"
+        ),
+    log:
+        logs / "qc/{platform}/{capture_id}/empties/selection.log",
+    script:
+        "../scripts/qc_empties_selection.py"

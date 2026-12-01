@@ -212,6 +212,8 @@ The domain is the set of rows a table covers. A table of each set's barcodes giv
 | `predemux_cells` | the barcodes of the capture's list (captures.csv `barcodes`), the `cells` set, as each engine's barcode file holds them |
 | `empties` | the barcodes of the empty-droplet selection, the `empties` set, as cellsnp-lite's barcode file holds them |
 | `engine_rows` | every row of each engine's site file in the barcode set |
+| `raw_matrix_from_lower_bound` | the barcodes of the raw matrix with at least the empties window's lower bound of gene-expression UMIs, and the barcodes of the capture's list that the raw matrix holds |
+| `raw_matrix_umi_bins` | UMI bins from 0 to the bin of the capture's largest total, which together count every barcode of the raw matrix |
 
 ### The row map: `rows.pileup.tsv.gz`
 
@@ -269,6 +271,25 @@ The run record gives each engine's rows by status under `products.barcode_sets.<
 
 The walk is vectorised: candidates come from a sort of the keys, the furthest record reached is a running maximum per contig, and the picks of rows with several candidates come from a pass repeated until it settles, with a loop over those rows alone if it does not.
 
+### The empties set: `droplets.pileup.empties.tsv.gz`, `umi_bins.pileup.empties.tsv`
+
+`select_empty_barcodes` picks a capture's empty droplets for the soup pileup: the barcodes of the raw matrix outside the capture's barcode list whose gene-expression UMI total lies in its window, both ends included. It keeps the selected list and a one-row `summary.csv` that records the window it used, and discards every barcode's total. Rule `qc_empties_selection` reads the same raw matrix and list and that `summary.csv`, counts each barcode's UMIs again as the selector does, and writes two tables in the capture's `empties/` QC folder. The run record reads them and writes the selection's facts and checks under `products.barcode_sets.empties.selection` (below). Both run for every capture under `qc: true` when `barcode_sets` holds `empties`. Nothing is written beside the selector, so neither the selector nor the empties pileup runs again.
+
+| File | Key | One row per | Holds |
+|---|---|---|---|
+| `droplets.pileup.empties.tsv.gz` | `capture_id`, `barcode` | barcode of the raw matrix with at least the window's lower bound of UMIs, and barcode of the list that the raw matrix holds | `n_umi_gex`, `in_barcode_list`, `in_window`, `is_selected` |
+| `umi_bins.pileup.empties.tsv` | `capture_id`, `umi_bin_lo` | UMI bin, from 0 to the bin of the capture's largest total | `umi_bin_hi`, `bin_in_window`, and the barcodes and UMIs outside and inside the list |
+
+**The window.** The tables use the window the selector recorded in its `summary.csv`, so they describe the selection that was made. The config's window is in the run record's collector (`collector.config.parameters.empties.umi_window`), and `config_umi_window_status` says whether the two are the `same` or the config `differs`, as it does when the config changed and the selector did not run again.
+
+**What is counted.** A barcode's total is the sum of its raw-matrix UMIs over the features whose type, the third column of the features file, is `Gene Expression`, as in the selector. A matrix of several modalities adds its gene-expression rows only: antibody, CRISPR guide and multiplexing capture rows are left out, and the run record lists every feature type with its number of features. A features file without a type column counts every row.
+
+**`in_barcode_list`.** The list is the captures sheet's `barcodes` column, the barcodes the module piles as cells. It can be narrower than Cell Ranger's called cells, since a filter upstream (such as a predemux filter) may drop some. A barcode outside the list may therefore still be one of Cell Ranger's cells, and the selector takes it as an empty droplet when its total lies in the window. The table holds no Cell Ranger call, so it cannot tell such a barcode apart.
+
+**Rows.** A barcode of the raw matrix with no row has fewer UMIs than the window's lower bound and is outside the list. It is not absent from the capture: `umi_bins.pileup.empties.tsv` counts it. A barcode of the list that the raw matrix does not hold has no row either, and the run record counts it (`n_not_in_raw_matrix`).
+
+**UMI bins.** Bins start at 0 and at 1, 2 and 5 times each power of ten. The window's lower bound and one past its upper bound are added as starts, so each bin lies wholly inside or outside the window. The bins' barcodes add up to every barcode of the raw matrix.
+
 ## The run record: `run.json`
 
 Each capture gets `<outs.qc>/<platform>/<capture_id>/run.json`, written by rule `qc_run_record` with `qc_io.write_json`. It says what this QC run is and what it read. Its two parts are kept apart:
@@ -297,10 +318,18 @@ The record holds no time stamp and no path that the config does not give as writ
 | `...engines.<engine>.matrices.<file>` | `n_rows`, `n_cols` and `n_entries` from the size line, and whether they equal the row axis, the barcode axis and the file's entry lines |
 | `...engines.<engine>.producer` | `n_logs_expected`, `n_logs_read`, `log_sha256` (by the log's file name), `version`, `options`, `bam` and `from_logs`: each a value from a kept log or `unavailable_in_source_run` |
 | `...engines.<engine>.row_map` | The row map's rows of the engine: `n_rows`, `n_rows_by_status`, `n_rows_resolved_unique`, `contig_order_matches_panel`, `n_rows_equal_row_axis` |
+| `products.barcode_sets.empties.selection` | How the empties set was chosen, read from the two tables above, the selector's `summary.csv`, the raw matrix and the capture's list: `umi_window` (the selector's) and `config_umi_window_status`, `feature_types_counted`, `raw_matrix` (barcodes, features, features counted, each feature type with its count, the entries of the size line, whether the size line equals the axes, and the digests of the barcodes and features files), `barcode_list` (the capture's list: rows, barcodes, those the raw matrix holds and does not), `counts` (barcodes and UMIs below, in and above the window, outside and inside the list), `share_umi_in_window` and `checks` |
 | `tables.<path>` | Each declared table: `n_rows`, `sha256`, `domain` |
 | `qc_files.<path>` | Each declared QC file that is not a table: `sha256` |
 
 **The barcode axes.** `barcode_axis_sha256` is the sha256 of the list in its order, one barcode a line, as `zcat barcodes.tsv.gz | sha256sum` gives it; for popscle it is the `BARCODE` column of `pileup.cel.gz` written that way. `barcode_members_sha256` is the same over the sorted distinct barcodes, so a list reordered with the same members changes the first digest and not the second. `order_against_list` is `same` when the axis holds its barcodes in the list's order (as a subsequence when the members differ), else `sorted` when it is in byte order, else `other`.
+
+**The empties selection.** `share_umi_in_window` gives the UMIs of the barcodes outside the list that lie in the window over two denominators: the UMIs of every barcode outside the list with at least the lower bound (`of_outside_list_from_lower_bound`), and the UMIs of every barcode outside the list (`of_outside_list`). Each says how much of the RNA outside the list the soup pileup reads. Neither is the share of a cell's RNA that is ambient, and neither says that the selected droplets are empty: a barcode in the window may hold debris of a cell or a copy of another capture's cell, and a barcode above the window may be a cell that the list leaves out. Its two checks are recorded values:
+
+- `selector_list` compares the barcodes `is_selected` marks with the selector's `barcodes.tsv.gz`, by members. `differ` comes with the count each holds alone, and means that the list or the raw matrix changed after the selector ran.
+- `selector_summary` compares the fields of `summary.csv` computed again from the tables and the list: the raw matrix's barcodes, the list's barcodes and those of them in the window, and the selected barcodes and their UMIs.
+
+The empties pileup's barcode file against the selected list is the empties set's `engines.cellsnp.barcode_axis` (`members_equal_list`, `order_against_list`), and the selected list's digest is its `barcode_list.barcode_axis_sha256`. The selector writes its list sorted in byte order, and cellsnp-lite 1.2.2 sorts the barcodes it is given before it writes them, so the order is `same`.
 
 **What the kept logs give.** The engines' rules write their logs under `outs.logs`. The run record reads a log by its path when it exists; logs are not inputs, so a tree without them, such as a copy a consumer tracks with DVC, plans nothing for them. Every log read is counted and digested, and a fact comes only from a log in the tool's own form: a cellsnp-lite log that does not open with its start line gives none.
 
@@ -323,7 +352,6 @@ The empties set has its own cellsnp log, `empties/cellsnp/<platform>/<capture_id
 - `run_id` is the first 16 hex characters of a sha256 over what is known before any output is written: the module, the units version, the capture, the collector's config, the panel's digests, bcftools version and header contig list, each barcode list's ordered digest and the BAM's header digest and object id. It leaves out the commit keys, the configured paths (`inputs` and `panel.common_sites`, which stay in the record: each file they name is named by its digest, and a path differs between clones), the engine outputs and the QC files, so equal `run_id` values do not prove equal products: compare `git_commit` and the digests under `products`, `tables` and `qc_files` too.
 
 **In comparisons.** `.tests/integration/compare_golden.py` reads a `.json` file as JSON and leaves out `git_commit`, `git_dirty`, `consumer_commit` and `log_sha256` at every level. Every other value is compared.
-
 ## Writing and reading from a script
 
 QC rules run `script:` files in the controller's environment (standard library, pandas and numpy). Snakemake 7.32 adds the folder of a local script to `sys.path`, so a script in `workflow/scripts/` imports the shared module by name:
