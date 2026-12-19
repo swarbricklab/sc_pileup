@@ -199,8 +199,12 @@ _panel_build = bool(_panel.get("build_in_workflow", False))
 _panel_common = (_panel.get("common_sites") or "").strip()
 _panel_informative = bool(_panel.get("informative", True))
 # Arg strings for the tool (module-level: avoid f-strings inside defs -- see note).
+_panel_fill_r2 = _panel.get("fill_r2", None)
 panel_common_arg = ("--common-sites " + _panel_common) if _panel_common else ""
 panel_informative_arg = "--informative" if _panel_informative else ""
+# demuxlet --geno-error-coeff aborts on the first site without INFO/R2; vireo and
+# souporcell never read it. null = leave INFO alone.
+panel_fill_r2_arg = ("--fill-r2 " + str(_panel_fill_r2)) if _panel_fill_r2 is not None else ""
 
 
 def pool_donors(wildcards):

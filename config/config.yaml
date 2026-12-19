@@ -88,6 +88,14 @@ panel:
   # for somatic/Track-A (enforced when panel_kind: somatic).
   common_sites: null
   informative: true          # drop sites not polymorphic among the pool (-c 1:minor); must be false for panel_kind: somatic
+  # Fill INFO/R2 with this value where a site has none, so the panel stays
+  # readable by popscle demuxlet/freemuxlet: they model per-site genotype error
+  # as [offset] + [1-offset]*[coeff]*[1-R2] and ABORT on the first site without
+  # an R2. Array TYPED sites carry ER2 not R2, and WGS/WTS-derived genotypes
+  # carry neither, so any multi-source panel has gaps. Existing R2 values are
+  # kept. 1 = "as good as directly observed". null = leave INFO untouched
+  # (fine if only vireo/souporcell will read the panel -- neither looks at INFO).
+  fill_r2: null
 
 # -- Parameters -- #
 params:
