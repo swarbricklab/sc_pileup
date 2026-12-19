@@ -15,6 +15,7 @@
 #   panel.common_sites -> restrict to a common-SNP backbone (harmonise sources)
 #   donors             -> subset to the pool (captures.csv `donors` column)
 #   panel.informative  -> keep only sites polymorphic among those donors
+#   panel.fill_r2      -> give every site an INFO/R2 (demuxlet prerequisite)
 # The output doubles as snp_demux's donor genotype panel (same file => pileup
 # sites and demux genotypes identical by construction).
 
@@ -35,6 +36,7 @@ rule informative_panel:
         out_root=str(out_dir / "panel"),
         common_arg=panel_common_arg,
         informative_arg=panel_informative_arg,
+        fill_r2_arg=panel_fill_r2_arg,
     shell:
         """
         bash {input.tool} \
@@ -42,6 +44,6 @@ rule informative_panel:
             --out-dir {params.out_root} \
             --capture {wildcards.capture_id} \
             --donors '{params.donors}' \
-            {params.common_arg} {params.informative_arg} \
+            {params.common_arg} {params.informative_arg} {params.fill_r2_arg} \
             >{log} 2>&1
         """
